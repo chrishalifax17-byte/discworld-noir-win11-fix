@@ -327,6 +327,13 @@ static const char fs_src[] =
     "  if (use3d != 0) {\n"
     "    vec4 vis = texture2D(visTex, uv);\n"
     "    vec4 hc = texture2D(hiChar, uv);\n"     /* premultiplied colour, alpha = coverage */
+    "    if (mode != 1) {\n"                     /* unsharp mask inside the character (not Smooth) */
+    "      vec2 o = 1.0 / outSize;\n"
+    "      vec4 n = 0.25 * (texture2D(hiChar, uv + vec2(o.x, 0.0)) + texture2D(hiChar, uv - vec2(o.x, 0.0))\n"
+    "                     + texture2D(hiChar, uv + vec2(0.0, o.y)) + texture2D(hiChar, uv - vec2(0.0, o.y)));\n"
+    "      float inner = smoothstep(0.9, 1.0, min(hc.a, n.a));\n"   /* not at the outline: no halos */
+    "      hc.rgb = clamp(hc.rgb + 0.6 * inner * (hc.rgb - n.rgb), 0.0, 1.0);\n"
+    "    }\n"
     "    if (useBg != 0)\n"                      /* game's silhouette outside the HD one */
     "      col = mix(col, texture2D(hiTex, uv).rgb, clamp(vis.g * (1.0 - hc.a), 0.0, 1.0));\n"
     "    col = col * (1.0 - vis.r * hc.a) + vis.r * hc.rgb;\n"
@@ -710,6 +717,11 @@ static const char fs3d_src[] =
     "  float s = clamp(t.z - 0.5, 0.0, 21.0);\n"   /* smooth shading, same average level */
     "  float s0 = floor(s), s1 = min(s0 + 1.0, 21.0), fs = s - s0;\n"
     "  vec2 p = t.xy - 0.5, b = floor(p), f = p - b;\n"
+    /* Magnified texels: shorten the blend between neighbours to about half a
+     * texel (or one screen pixel), so texture detail stays crisp without
+     * turning into visible squares; minified texels keep plain bilinear. */
+    "  vec2 bw = clamp(fwidth(t.xy), vec2(0.55), vec2(1.0));\n"
+    "  f = clamp((f - 0.5) / bw + 0.5, 0.0, 1.0);\n"
     "  vec4 acc = vec4(0.0);\n"
     "  float i; float w;\n"
     "  i = idx(b, page); w = (1.0 - f.x) * (1.0 - f.y);\n"

@@ -45,7 +45,7 @@ the plain stretch.
 Lewton and the other 3D characters are redrawn by your graphics card at full screen
 resolution instead of being stretched from 640×432. The game's own 3D renderer still runs,
 but every polygon it draws is copied, then redrawn sharp and anti-aliased, with the
-original textures smoothly filtered and correct perspective. Scenery, text and the cursor
+original textures filtered to stay crisp, extra sharpening and correct perspective. Scenery, text and the cursor
 in front of a character still cover it, because the sharp version is only shown where
 the game's own picture shows the character. Shadows stay as the game draws them.
 

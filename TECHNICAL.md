@@ -245,13 +245,17 @@ framebuffer objects:
    texel, stepped shade), giving what the game's picture should contain.
 2. **hi** (2× the output picture + depth): the same polygons with w = view depth, so
    texturing is perspective-correct, a manual bilinear filter over the palette-resolved
-   texels (alpha from transparent texels) and shade rows blended smoothly.
+   texels (alpha from transparent texels) and shade rows blended smoothly. Where texels
+   are magnified, the bilinear weights are steepened so the blend between neighbours spans
+   about half a texel or one screen pixel (`fwidth`), which keeps texture detail crisp.
 3. **vis** (640×432): per game texel, `g` = the game's pixel is exactly (within one
    neighbouring texel) the colour **lo** predicts and is not the scene background, and
    `r` = the same thing dilated by a texel where **lo** has no coverage. Anything the game
    draws over a character, such as scenery occluders, text or the cursor, fails the test.
 4. The composite adds `hi` (premultiplied, alpha = coverage, so the 2× supersampling
-   anti-aliases edges) weighted by `vis.r`. With an HD background, game character pixels
+   anti-aliases edges) weighted by `vis.r`. Except with the Smooth filter, `hi` first gets
+   an unsharp mask (0.6 against its 4 neighbours) where it and its neighbours are fully
+   covered, so the outline gets no halo. With an HD background, game character pixels
    outside the HD silhouette (`vis.g × (1 − hi.a)`) are replaced by the background.
 
 A frame without polygons keeps the previous list for 50 frames; a new background clears
