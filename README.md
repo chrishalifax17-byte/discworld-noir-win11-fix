@@ -40,25 +40,32 @@ game to cycle them; your choice is remembered:
 This works on gameplay, menus and cutscenes. If OpenGL can't start, the game falls back to
 the plain stretch.
 
-### Optional: AI-upscaled HD backgrounds (F12)
+### Optional: AI-upscaled HD backgrounds and cutscenes (F12)
 
-The game's 306 background paintings can be extracted from your own copy, upscaled 4× with
-[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), and shown in game in place of the
-originals. Characters, text and effects stay as the game draws them; each pixel that still
-shows the original background is replaced by the HD version, with soft edges. Press **F12**
-to toggle (remembered). Scenes without an HD version, the city map and cutscenes look as
-before.
+The game's 306 background paintings and all 83 cutscenes (13,414 frames) can be extracted
+from your own copy, upscaled with [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN),
+and shown in game in place of the originals:
+
+- **Backgrounds** are upscaled 4×. Characters, text and effects stay as the game draws
+  them; each pixel that still shows the original background is replaced by the HD
+  version, with soft edges. With the Sharp filter, characters drawn over an HD background
+  get extra sharpening so they don't look soft next to it.
+- **Cutscenes** are upscaled 2×. The renderer recognises each movie frame as it plays and
+  shows the HD frame instead. Subtitles and the game's own audio are unaffected.
+- Press **F12** to toggle both (remembered). The city map looks as before.
 
 No upscaled art is included here. You build it from your own game files:
 
-1. Build the extractor: `gcc -O2 -static -o noir_extract.exe remaster/noir_extract.c -lz`
-   (MSYS2 UCRT64, for example).
+1. Build the tools (MSYS2 UCRT64, for example):
+   `gcc -O2 -static -o noir_extract.exe remaster/noir_extract.c -lz` and
+   `gcc -O2 -static -o bmv_extract.exe remaster/bmv_extract.c -lz`
 2. Download `realesrgan-ncnn-vulkan-20220424-windows.zip` from the Real-ESRGAN v0.2.5.0
    release and unzip it.
-3. Run (about 40 minutes on a modern GPU, about 1.1 GB):
+3. Run it. Backgrounds take about 40 minutes and 1.1 GB; adding `-Movies` takes about 45
+   more minutes and 7 GB:
 
    ```bat
-   powershell -ExecutionPolicy Bypass -File remaster\make_hd_backgrounds.ps1 -GameDir "C:\DiscNoir" -RealEsrgan "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" -Extractor ".\noir_extract.exe"
+   powershell -ExecutionPolicy Bypass -File remaster\make_hd_backgrounds.ps1 -GameDir "C:\DiscNoir" -RealEsrgan "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" -Extractor ".\noir_extract.exe" -BmvDecoder ".\bmv_extract.exe" -Movies
    ```
 
 If HD backgrounds don't appear, the game writes a diagnostic line to

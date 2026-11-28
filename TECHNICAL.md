@@ -177,6 +177,32 @@ the CD check. In the shader, each source texel that equals the original backgrou
 between the filtered frame and the HD texture, so sprites, the 3D characters, text, fades and
 other overlays fall back to the normal path.
 
+### HD cutscenes
+
+Noir's `.bmv` movies (Tinsel 3 variant: 640×432, 16-bit, 12 fps) are decoded by
+[remaster/bmv_extract.c](remaster/bmv_extract.c), a port of ScummVM's `t3PrepBMV`. Each
+frame is a partial palette update followed by a nibble-coded stream of DELTA / RAW / RUN
+operations; packets are walked as in `DoBMVFrame`, and audio is skipped. Alongside the
+PNG frames it writes a `.sig` file with the same 256-point fingerprint per frame that
+backgrounds use. `make_movie_index.py` packs these into `remaster/movies.bin`, with each
+movie's frames in order.
+
+Movies reach the screen through the same frame Blt as everything else, so no hook into
+the movie player is needed. For each new frame the render thread first tries the next few
+frames after the last match, then a hash table keyed on 16 of the sample points, then
+(while a movie is playing) a ±48-frame window around the last match. A frame needs 200 of
+256 points to match, which lets subtitles cover a few. A matched frame's original PNG and
+HD JPEG go through the same texture path and per-pixel mask as the backgrounds, so the
+subtitles the game draws over the movie stay intact.
+
+### Character sharpening
+
+With the Sharp filter and an HD background or movie frame loaded, pixels that don't match
+the original (the 3D characters, sprites and text) get extra sharpening:
+`col + 0.9 × (lanczos − mitchell)`, clamped and weighted by the mismatch mask. True
+high-resolution characters would mean replacing the game's software 3D renderer; that is
+not done.
+
 ## 6. CD check (not patched)
 
 If `CD Path` isn't set, `0x440320` scans drive letters C–Z for `DRIVE_CDROM` and looks

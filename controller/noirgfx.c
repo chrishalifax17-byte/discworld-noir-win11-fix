@@ -292,6 +292,11 @@ static const char fs_src[] =
     "  }\n"
     "  if (useBg != 0 && mode != 2) {\n"
     "    float m = bgMask(pos);\n"
+    "    if (mode == 0 && m < 1.0) {\n"   /* sharpen characters/overlays to suit HD backgrounds */
+    "      vec3 soft = sample4x4(pos, false);\n"
+    "      vec3 sh = clamp(col + 0.9 * (col - soft), 0.0, 1.0);\n"
+    "      col = mix(col, sh, 1.0 - m);\n"
+    "    }\n"
     "    if (m > 0.0) col = mix(col, texture2D(hiTex, uv).rgb, m);\n"
     "  }\n"
     "  {\n"
@@ -371,6 +376,93 @@ static void *read_whole(const char *path, u32 *len)
     return buf;
 }
 
+/* ---- HD cutscenes: every movie frame has an entry like a background ---- */
+#define MOVIE_ITEM 0x10000          /* item ids >= this are movie frames */
+#define MHASH_SIZE 65536
+static BGENTRY *g_movs;
+static u32 g_nmovs;
+static u16 *g_mhash;                /* open addressing: movie index + 1, 0 = empty */
+static int g_mov_last = -1;         /* last matched movie frame */
+
+static u32 movie_hash(const u32 *v, int stride_is_frame)
+{
+    /* FNV-1a over 16 sample points (sig indices 0, 17, 34, ... 255) */
+    u32 h = 2166136261u;
+    for (int k = 0; k < 16; k++) {
+        int i = k * 17;
+        u32 x = stride_is_frame ? v[sig_y(i) * SRC_W + sig_x(i)] : v[i];
+        h = (h ^ x) * 16777619u;
+    }
+    return h;
+}
+
+static void movies_init(void)
+{
+    u32 len;
+    char ipath[300];
+    game_path(ipath, sizeof ipath, "remaster\\movies.bin", 0, 0);
+    const u8 *idx = (const u8 *)read_whole(ipath, &len);
+    if (!idx || len < 8 || idx[0] != 'N' || idx[1] != 'M' || idx[2] != 'V' || idx[3] != '1' ||
+        len < 8 + *(const u32 *)(idx + 4) * sizeof(BGENTRY) || *(const u32 *)(idx + 4) > 60000)
+        return;
+    g_mhash = (u16 *)pVirtualAlloc(0, MHASH_SIZE * 2, 0x3000, 4);
+    if (!g_mhash)
+        return;
+    g_movs = (BGENTRY *)(idx + 8);
+    g_nmovs = *(const u32 *)(idx + 4);
+    for (u32 m = 0; m < g_nmovs; m++) {
+        u32 slot = movie_hash(g_movs[m].sig, 0) & (MHASH_SIZE - 1);
+        while (g_mhash[slot])
+            slot = (slot + 1) & (MHASH_SIZE - 1);
+        g_mhash[slot] = (u16)(m + 1);
+    }
+}
+
+static int movie_score(const u32 *frame, int m)
+{
+    const u32 *s = g_movs[m].sig;
+    int score = 0;
+    for (int i = 0; i < SIG_N; i++)
+        score += frame[sig_y(i) * SRC_W + sig_x(i)] == s[i];
+    return score;
+}
+
+/* Which cutscene frame is on screen, if any?  Subtitles may cover a few sample
+ * points, so a frame needs 200 of 256 to match.  Try the frames right after the
+ * last match first, then the hash table, then (while a movie is playing) the
+ * neighbourhood of the last match. */
+static int identify_movie(const u32 *frame)
+{
+    if (!g_nmovs)
+        return -1;
+    if (g_mov_last >= 0) {
+        for (int d = 1; d <= 3; d++) {
+            int m = g_mov_last + d;
+            if (m < (int)g_nmovs && movie_score(frame, m) >= 200)
+                return g_mov_last = m;
+        }
+        if (movie_score(frame, g_mov_last) >= 200)
+            return g_mov_last;
+    }
+    u32 slot = movie_hash(frame, 1) & (MHASH_SIZE - 1);
+    for (int probes = 0; g_mhash[slot] && probes < 64; probes++) {
+        int m = g_mhash[slot] - 1;
+        if (movie_score(frame, m) >= 200)
+            return g_mov_last = m;
+        slot = (slot + 1) & (MHASH_SIZE - 1);
+    }
+    if (g_mov_last >= 0) {
+        int lo = g_mov_last - 48, hi = g_mov_last + 48;
+        if (lo < 0) lo = 0;
+        if (hi > (int)g_nmovs - 1) hi = (int)g_nmovs - 1;
+        for (int m = lo; m <= hi; m++)
+            if (movie_score(frame, m) >= 200)
+                return g_mov_last = m;
+        g_mov_last = -1;
+    }
+    return -1;
+}
+
 static void hd_init(void)
 {
     u32 len;
@@ -400,6 +492,7 @@ static void hd_init(void)
     pglGenTextures(1, &g_tex_low);
     pglGenTextures(1, &g_tex_hi);
     g_hd_ready = 1;
+    movies_init();
     hd_status();
 }
 
@@ -419,6 +512,7 @@ static void hd_status(void)
     char s[160], *p = s;
     p = put_s(p, "stage="); p = put_i(p, g_hd_stage);
     p = put_s(p, " bgs="); p = put_i(p, (int)g_nbgs);
+    p = put_s(p, " movies="); p = put_i(p, (int)g_nmovs);
     p = put_s(p, " best="); p = put_s(p, g_last_best >= 0 ? g_bgs[g_last_best].name : "-");
     p = put_s(p, " score="); p = put_i(p, g_last_score);
     p = put_s(p, " loaded="); p = put_i(p, g_bg_ok);
@@ -447,7 +541,8 @@ static int identify(const u32 *frame)
     }
     if (best_score < 80)
         return -1;
-    if (g_bg_cur >= 0 && best != g_bg_cur && cur_score >= 80 && best_score < cur_score + 32)
+    if (g_bg_cur >= 0 && g_bg_cur < MOVIE_ITEM && best != g_bg_cur && cur_score >= 80 &&
+        best_score < cur_score + 32)
         return g_bg_cur;                     /* hysteresis: keep the current one */
     return best;
 }
@@ -498,12 +593,16 @@ static void select_bg(int b)
     if (b < 0)
         return;
     char path[300], name[40];
-    const char *dirs[2] = { "remaster\\sd\\", "remaster\\hd\\" };
+    int movie = b >= MOVIE_ITEM;
+    const char *dirs[2] = { movie ? "remaster\\movies\\sd\\" : "remaster\\sd\\",
+                            movie ? "remaster\\movies\\hd\\" : "remaster\\hd\\" };
+    const char *exts[2] = { ".png", movie ? ".jpg" : ".png" };
+    const BGENTRY *e = movie ? &g_movs[b - MOVIE_ITEM] : &g_bgs[b];
     int ok = 1, n = 0;
-    for (const char *s = g_bgs[b].name; *s && n < 31; s++) name[n++] = *s;
+    for (const char *s = e->name; *s && n < 31; s++) name[n++] = *s;
     name[n] = 0;
     for (int k = 0; k < 2 && ok; k++) {
-        game_path(path, sizeof path, dirs[k], name, ".png");
+        game_path(path, sizeof path, dirs[k], name, exts[k]);
         ok = load_png(path, k ? g_tex_hi : g_tex_low, k ? 2 : 1, k);
     }
     g_bg_ok = ok;
@@ -613,7 +712,10 @@ static u32 __stdcall render_thread(void *arg)
             pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SRC_W, SRC_H, GL_BGRA, GL_UNSIGNED_BYTE,
                              g_buf[g_cons]);
             if (g_hd_ready && g_hd_on)
-                select_bg(identify(g_buf[g_cons]));
+            {
+                int m = identify_movie(g_buf[g_cons]);
+                select_bg(m >= 0 ? MOVIE_ITEM + m : identify(g_buf[g_cons]));
+            }
             fresh = 1;
         }
         if (fresh || g_mode != last_mode || g_hd_on != last_hd) {
