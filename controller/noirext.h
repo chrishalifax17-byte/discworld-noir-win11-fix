@@ -26,4 +26,24 @@ typedef void *(__stdcall *LoadLibraryA_t)(const char *);
 void *ext_proc(const char *dll, const char *name);   /* GetModuleHandle/LoadLibrary + GetProcAddress */
 void gfx_poll(void);                                 /* main-thread housekeeping (hotkey) */
 
+/* HD 3D characters: polygons captured from the game's 3D renderer (noir3d.c)
+ * for one frame, redrawn by noirgfx.c's render thread. */
+#define R3D_MAXP       3000         /* polygons per frame */
+#define R3D_MAXMAT     4            /* models (texture sets) per frame */
+#define R3D_SHADE_ROWS 22           /* shade table: 22 brightness rows x 256 colours */
+typedef struct {
+    u8 n, page, pad[2];             /* vertex count (3..8); page = model * 4 + texture page */
+    float x[8], y[8], z[8], u[8], v[8];
+    u8 s[8];                        /* shade row per vertex */
+} R3POLY;
+typedef struct {
+    u32 npolys, nmats, dropped, foreign;
+    u32 mat_base[R3D_MAXMAT];
+    u8 page_ok[R3D_MAXMAT][4];
+    u16 shade[R3D_MAXMAT][R3D_SHADE_ROWS * 256];
+    u8 pages[R3D_MAXMAT * 4][65536];
+    R3POLY polys[R3D_MAXP];
+} R3SLOT;
+extern R3SLOT *volatile r3d_cur;
+
 #endif

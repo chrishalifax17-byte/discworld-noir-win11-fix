@@ -79,6 +79,10 @@ WAPI(void, glEnd, void);
 WAPI(void, glTexCoord2f, float, float);
 WAPI(void, glVertex2f, float, float);
 WAPI(void, glEnable, u32);
+WAPI(void, glDisable, u32);
+WAPI(void, glDepthFunc, u32);
+WAPI(void, glTexCoord4f, float, float, float, float);
+WAPI(void, glVertex4f, float, float, float, float);
 /* GL 2.0 (via wglGetProcAddress) */
 WAPI(u32, glCreateShader, u32);
 WAPI(void, glShaderSource, u32, int, const char *const *, const int *);
@@ -94,6 +98,15 @@ WAPI(void, glUniform1i, int, int);
 WAPI(void, glUniform2f, int, float, float);
 WAPI(int, wglSwapIntervalEXT, int);
 WAPI(void, glActiveTexture, u32);
+/* HD 3D characters: framebuffer objects (GL 3.0 / ARB_framebuffer_object) */
+WAPI(void, glGenFramebuffers, int, u32 *);
+WAPI(void, glBindFramebuffer, u32, u32);
+WAPI(void, glFramebufferTexture2D, u32, u32, u32, u32, int);
+WAPI(void, glGenRenderbuffers, int, u32 *);
+WAPI(void, glBindRenderbuffer, u32, u32);
+WAPI(void, glRenderbufferStorage, u32, u32, int, int);
+WAPI(void, glFramebufferRenderbuffer, u32, u32, u32, u32);
+WAPI(u32, glCheckFramebufferStatus, u32);
 /* HD backgrounds: file access and GDI+ PNG decoding */
 WAPI(void *, CreateFileA, const char *, u32, u32, void *, u32, u32, void *);
 WAPI(int, ReadFile, void *, void *, u32, u32 *, void *);
@@ -140,6 +153,9 @@ static void *g_event;
 static void *g_hkey;
 static int g_prev_f11, g_prev_f12;
 static volatile int g_hd_on = 1;    /* HD backgrounds enabled (F12) */
+static volatile int g_r3d_on = 1;   /* HD 3D characters enabled (Shift+F12) */
+static volatile int g_r3d_ok;       /* render thread has set up the 3D redraw */
+static R3SLOT *g_r3slot[3];         /* polygon capture, one per frame slot */
 
 #define NEWFLAG 4u
 
@@ -162,6 +178,8 @@ static int resolve_all(void)
     R("opengl32.dll", glTexSubImage2D); R("opengl32.dll", glPixelStorei);
     R("opengl32.dll", glBegin); R("opengl32.dll", glEnd); R("opengl32.dll", glTexCoord2f);
     R("opengl32.dll", glVertex2f); R("opengl32.dll", glEnable);
+    R("opengl32.dll", glDisable); R("opengl32.dll", glDepthFunc);
+    R("opengl32.dll", glTexCoord4f); R("opengl32.dll", glVertex4f);
 #undef R
     return 1;
 }
@@ -207,15 +225,19 @@ static void settings_open(void)
         size = 4;
         if (pRegQueryValueExA(g_hkey, "HDBackgrounds", 0, &type, &v, &size) == 0 && type == 4)
             g_hd_on = v != 0;
+        size = 4;
+        if (pRegQueryValueExA(g_hkey, "HD3D", 0, &type, &v, &size) == 0 && type == 4)
+            g_r3d_on = v != 0;
     }
 }
 
 static void settings_save(void)
 {
-    u32 v = (u32)g_mode, hd = g_hd_on ? 1 : 0;
+    u32 v = (u32)g_mode, hd = g_hd_on ? 1 : 0, r3 = g_r3d_on ? 1 : 0;
     if (g_hkey) {
         pRegSetValueExA(g_hkey, "Filter", 0, 4 /* REG_DWORD */, &v, 4);
         pRegSetValueExA(g_hkey, "HDBackgrounds", 0, 4, &hd, 4);
+        pRegSetValueExA(g_hkey, "HD3D", 0, 4, &r3, 4);
     }
 }
 
@@ -234,6 +256,9 @@ static const char fs_src[] =
     "uniform vec2 outSize;\n"
     "uniform int mode;\n"
     "uniform int useBg;\n"
+    "uniform sampler2D visTex;\n"     /* HD 3D: r = show HD character, g = game pixel is character */
+    "uniform sampler2D hiChar;\n"     /* HD 3D: characters redrawn at output resolution */
+    "uniform int use3d;\n"
     "varying vec2 uv;\n"
     "vec3 texel(vec2 p) {\n"
     "  p = clamp(p, vec2(0.0), srcSize - 1.0);\n"
@@ -299,6 +324,13 @@ static const char fs_src[] =
     "    }\n"
     "    if (m > 0.0) col = mix(col, texture2D(hiTex, uv).rgb, m);\n"
     "  }\n"
+    "  if (use3d != 0) {\n"
+    "    vec4 vis = texture2D(visTex, uv);\n"
+    "    vec4 hc = texture2D(hiChar, uv);\n"     /* premultiplied colour, alpha = coverage */
+    "    if (useBg != 0)\n"                      /* game's silhouette outside the HD one */
+    "      col = mix(col, texture2D(hiTex, uv).rgb, clamp(vis.g * (1.0 - hc.a), 0.0, 1.0));\n"
+    "    col = col * (1.0 - vis.r * hc.a) + vis.r * hc.rgb;\n"
+    "  }\n"
     "  {\n"
     "    if (mode == 3) {\n"
     "      float y = uv.y * srcSize.y;\n"
@@ -328,7 +360,7 @@ static u32 compile(u32 type, const char *src)
 /* ---- render thread ---- */
 static void *g_dc;
 static u32 g_prog, g_tex, g_tex_low, g_tex_hi;
-static int u_mode, u_src, u_out, u_usebg;
+static int u_mode, u_src, u_out, u_usebg, u_use3d;
 
 /* ---- HD backgrounds ---- */
 #define GL_TEXTURE0 0x84C0
@@ -609,6 +641,384 @@ static void select_bg(int b)
     hd_status();
 }
 
+/* ---- HD 3D characters ----
+ * noir3d.c records every textured polygon the game's 3D renderer draws (screen
+ * x/y in the 640x432 frame, view depth, texel u/v, shade row) together with the
+ * model's 8-bit texture pages and the 22-row shade table.  Each frame:
+ *   pass 1 (lo)  redraws them at 640x432 exactly as the game does (affine,
+ *                nearest texel, stepped shading) with a depth buffer;
+ *   pass 2 (vis) compares that with the game's own frame, texel by texel: where
+ *                the game shows something else (scenery in front, text, cursor)
+ *                the HD character must not be drawn;
+ *   pass 3 (hi)  redraws them at 2x the output resolution, perspective-correct,
+ *                with filtered textures and smooth shading;
+ * and the final composite puts pass 3 over the picture where pass 2 allows. */
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_RENDERBUFFER 0x8D41
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_DEPTH_COMPONENT24 0x81A6
+#define GL_DEPTH_TEST 0x0B71
+#define GL_LEQUAL 0x0203
+#define GL_DEPTH_BUFFER_BIT 0x0100
+#define GL_LUMINANCE 0x1909
+#define GL_LUMINANCE8 0x8040
+#define GL_TRIANGLE_FAN 0x0006
+#define R3D_PAGES (R3D_MAXMAT * 4)
+#define R3D_STALE 50                /* frames a polygon list survives without a redraw */
+
+static const char vs3d_src[] =
+    "#version 110\n"
+    "uniform int persp;\n"
+    "uniform vec2 zr;\n"              /* depth range: min, 1 / (max - min) */
+    "varying vec4 t;\n"
+    "void main() {\n"
+    "  t = gl_MultiTexCoord0;\n"      /* u, v (texels), shade row, page */
+    "  vec4 v = gl_Vertex;\n"         /* x, y (game pixels), view depth */
+    /* The game's spans (FPU in truncate mode) fill pixel p when left < p <= right,
+     * i.e. it samples pixel p at x = p, and row r at about y = r + 0.5. */
+    "  float xn = (v.x + 0.5) / 320.0 - 1.0;\n"
+    "  float yn = v.y / 216.0 - 1.0;\n"           /* row 0 at the bottom of the FBO = game row 0 */
+    "  float zn = clamp((v.z - zr.x) * zr.y, 0.0, 1.0) * 2.0 - 1.0;\n"
+    "  float w = persp != 0 ? max(v.z, 0.001) : 1.0;\n"
+    "  gl_Position = vec4(xn * w, yn * w, zn * w, w);\n"
+    "}\n";
+
+static const char fs3d_src[] =
+    "#version 110\n"
+    "uniform sampler2D pages;\n"      /* 256 x 256*16 texture indices */
+    "uniform sampler2D shades;\n"     /* 256 x 22*4 colours */
+    "uniform int hd;\n"
+    "varying vec4 t;\n"
+    "float idx(vec2 p, float page) {\n"
+    "  p = mod(floor(p), 256.0);\n"
+    "  return floor(texture2D(pages, vec2(p.x + 0.5, page * 256.0 + p.y + 0.5) / vec2(256.0, 4096.0)).r * 255.0 + 0.5);\n"
+    "}\n"
+    "vec3 pal(float i, float row) {\n"
+    "  return texture2D(shades, vec2((i + 0.5) / 256.0, (row + 0.5) / 88.0)).rgb;\n"
+    "}\n"
+    "void main() {\n"
+    "  float page = floor(t.w + 0.5);\n"
+    "  float rb = floor(page / 4.0) * 22.0;\n"
+    "  if (hd == 0) {\n"              /* as the game draws it */
+    "    float i = idx(t.xy, page);\n"
+    "    if (i < 0.5) discard;\n"
+    "    gl_FragColor = vec4(pal(i, rb + clamp(floor(t.z), 0.0, 21.0)), 1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  float s = clamp(t.z - 0.5, 0.0, 21.0);\n"   /* smooth shading, same average level */
+    "  float s0 = floor(s), s1 = min(s0 + 1.0, 21.0), fs = s - s0;\n"
+    "  vec2 p = t.xy - 0.5, b = floor(p), f = p - b;\n"
+    "  vec4 acc = vec4(0.0);\n"
+    "  float i; float w;\n"
+    "  i = idx(b, page); w = (1.0 - f.x) * (1.0 - f.y);\n"
+    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  i = idx(b + vec2(1.0, 0.0), page); w = f.x * (1.0 - f.y);\n"
+    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  i = idx(b + vec2(0.0, 1.0), page); w = (1.0 - f.x) * f.y;\n"
+    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  i = idx(b + vec2(1.0, 1.0), page); w = f.x * f.y;\n"
+    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  if (acc.a < 0.5) discard;\n"   /* transparent texels (index 0) */
+    "  gl_FragColor = vec4(acc.rgb / acc.a, 1.0);\n"
+    "}\n";
+
+/* Per game texel: r = HD character may be drawn here (dilated by one texel
+ * so the sharper HD silhouette is not clipped), g = the game's pixel is the
+ * character as our low-res redraw predicts. */
+static const char fsvis_src[] =
+    "#version 110\n"
+    "uniform sampler2D tex;\n"
+    "uniform sampler2D loChar;\n"
+    "uniform sampler2D bgTex;\n"      /* original background, when identified */
+    "uniform int useBg;\n"
+    "uniform vec2 srcSize;\n"
+    "vec3 fr(vec2 p) { return texture2D(tex, (p + 0.5) / srcSize).rgb; }\n"
+    "vec4 lc(vec2 p) { return texture2D(loChar, (p + 0.5) / srcSize); }\n"
+    "float dif(vec3 g, vec4 l) {\n"
+    "  vec3 d = abs(g - l.rgb);\n"
+    "  return l.a > 0.5 ? max(d.r, max(d.g, d.b)) : 1.0;\n"
+    "}\n"
+    "float isBg(vec2 p, vec3 g) {\n"      /* game pixel is exactly the scene background */
+    "  vec3 b = abs(g - texture2D(bgTex, (p + 0.5) / srcSize).rgb);\n"
+    "  return useBg != 0 && max(b.r, max(b.g, b.b)) < 0.025 ? 1.0 : 0.0;\n"
+    "}\n"
+    /* Both images come from the same 16-bit colours, so a character pixel matches
+     * exactly; the neighbours allow for a texel of difference in sampling. */
+    "float match(vec2 p) {\n"         /* game pixel == our pixel here or right next to it */
+    "  vec4 l = lc(p);\n"
+    "  if (l.a < 0.5) return 0.0;\n"
+    "  vec3 g = fr(p);\n"
+    "  if (isBg(p, g) > 0.5) return 0.0;\n"
+    "  float d = dif(g, l);\n"
+    "  d = min(d, dif(g, lc(p + vec2(1.0, 0.0))));\n"
+    "  d = min(d, dif(g, lc(p - vec2(1.0, 0.0))));\n"
+    "  d = min(d, dif(g, lc(p + vec2(0.0, 1.0))));\n"
+    "  d = min(d, dif(g, lc(p - vec2(0.0, 1.0))));\n"
+    "  return d < 0.01 ? 1.0 : 0.0;\n"
+    "}\n"
+    "void main() {\n"
+    "  vec2 p = floor(gl_FragCoord.xy);\n"
+    "  float m = match(p), v = m;\n"
+    "  if (lc(p).a < 0.5) {\n"
+    "    v = max(max(match(p + vec2(1.0, 0.0)), match(p - vec2(1.0, 0.0))),\n"
+    "            max(match(p + vec2(0.0, 1.0)), match(p - vec2(0.0, 1.0))));\n"
+    /* a game edge pixel just outside our silhouette: not background, and the
+     * colour of the character next to it */
+    "    vec3 g = fr(p), b = abs(g - texture2D(bgTex, (p + 0.5) / srcSize).rgb);\n"
+    "    if (useBg != 0 && max(b.r, max(b.g, b.b)) > 0.06) {\n"
+    "      float d = min(min(dif(g, lc(p + vec2(1.0, 0.0))), dif(g, lc(p - vec2(1.0, 0.0)))),\n"
+    "                    min(dif(g, lc(p + vec2(0.0, 1.0))), dif(g, lc(p - vec2(0.0, 1.0)))));\n"
+    "      m = d < 0.01 ? 1.0 : 0.0;\n"
+    "    }\n"
+    "  }\n"
+    "  gl_FragColor = vec4(v, m, 0.0, 1.0);\n"
+    "}\n";
+
+static u32 g_prog3d, g_progvis;
+static int u3_persp, u3_zr, u3_hd, uv_usebg;
+static u32 g_t_pages, g_t_shades, g_t_lo, g_t_vis, g_t_hi;
+static u32 g_fb_lo, g_fb_vis, g_fb_hi, g_rb_lo, g_rb_hi;
+static int g_hi_w, g_hi_h;
+static R3POLY *g_list;              /* last captured polygon list (render thread copy) */
+static int g_nlist, g_list_age;
+static float g_zmin, g_zmax;
+static u32 *g_shade_tmp;
+static int g_r3_frames, g_r3_foreign, g_r3_dropped, g_r3_mats;
+static const char *g_r3_err = "init";
+
+static int resolve_fbo(void)
+{
+#define G(f) if (!(p##f = (f##_t)pwglGetProcAddress(#f))) return 0
+    G(glGenFramebuffers); G(glBindFramebuffer); G(glFramebufferTexture2D);
+    G(glGenRenderbuffers); G(glBindRenderbuffer); G(glRenderbufferStorage);
+    G(glFramebufferRenderbuffer); G(glCheckFramebufferStatus);
+#undef G
+    return pglActiveTexture != 0;
+}
+
+static u32 link(const char *vsrc, const char *fsrc)
+{
+    u32 vs = compile(GL_VERTEX_SHADER, vsrc), fs = compile(GL_FRAGMENT_SHADER, fsrc);
+    if (!vs || !fs)
+        return 0;
+    u32 p = pglCreateProgram();
+    int ok = 0;
+    pglAttachShader(p, vs);
+    pglAttachShader(p, fs);
+    pglLinkProgram(p);
+    pglGetProgramiv(p, GL_LINK_STATUS, &ok);
+    return ok ? p : 0;
+}
+
+/* Create texture `tex` on unit `unit` (left bound there) with the given filter. */
+static void make_tex(u32 *tex, int unit, int w, int h, u32 ifmt, u32 fmt, int linear)
+{
+    pglGenTextures(1, tex);
+    pglActiveTexture(GL_TEXTURE0 + unit);
+    pglBindTexture(GL_TEXTURE_2D, *tex);
+    pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+    pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, linear ? GL_LINEAR : GL_NEAREST);
+    pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    pglTexImage2D(GL_TEXTURE_2D, 0, (int)ifmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, 0);
+}
+
+static int make_fbo(u32 *fb, u32 tex, u32 *rb, int w, int h)
+{
+    pglGenFramebuffers(1, fb);
+    pglBindFramebuffer(GL_FRAMEBUFFER, *fb);
+    pglFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (rb) {
+        pglGenRenderbuffers(1, rb);
+        pglBindRenderbuffer(GL_RENDERBUFFER, *rb);
+        pglRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        pglFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, *rb);
+    }
+    int ok = pglCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    pglBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return ok;
+}
+
+static void r3d_status(void);
+
+static void r3d_init(void)
+{
+    if (!resolve_fbo()) { g_r3_err = "no framebuffer objects"; return; }
+    g_prog3d = link(vs3d_src, fs3d_src);
+    g_progvis = link(vs_src, fsvis_src);
+    if (!g_prog3d || !g_progvis) { g_r3_err = "shader"; return; }
+    pglUseProgram(g_prog3d);
+    pglUniform1i(pglGetUniformLocation(g_prog3d, "pages"), 5);
+    pglUniform1i(pglGetUniformLocation(g_prog3d, "shades"), 6);
+    u3_persp = pglGetUniformLocation(g_prog3d, "persp");
+    u3_zr = pglGetUniformLocation(g_prog3d, "zr");
+    u3_hd = pglGetUniformLocation(g_prog3d, "hd");
+    pglUseProgram(g_progvis);
+    pglUniform1i(pglGetUniformLocation(g_progvis, "tex"), 0);
+    pglUniform1i(pglGetUniformLocation(g_progvis, "loChar"), 7);
+    pglUniform1i(pglGetUniformLocation(g_progvis, "bgTex"), 1);
+    uv_usebg = pglGetUniformLocation(g_progvis, "useBg");
+    pglUniform2f(pglGetUniformLocation(g_progvis, "srcSize"), (float)SRC_W, (float)SRC_H);
+    pglUseProgram(g_prog);
+
+    make_tex(&g_t_vis, 3, SRC_W, SRC_H, GL_RGBA8, GL_BGRA, 1);
+    make_tex(&g_t_hi, 4, 16, 16, GL_RGBA8, GL_BGRA, 1);
+    make_tex(&g_t_pages, 5, 256, 256 * R3D_PAGES, GL_LUMINANCE8, GL_LUMINANCE, 0);
+    make_tex(&g_t_shades, 6, 256, R3D_SHADE_ROWS * R3D_MAXMAT, GL_RGBA8, GL_BGRA, 0);
+    make_tex(&g_t_lo, 7, SRC_W, SRC_H, GL_RGBA8, GL_BGRA, 0);
+    pglActiveTexture(GL_TEXTURE0);
+    pglBindTexture(GL_TEXTURE_2D, g_tex);
+    if (!make_fbo(&g_fb_lo, g_t_lo, &g_rb_lo, SRC_W, SRC_H) ||
+        !make_fbo(&g_fb_vis, g_t_vis, 0, SRC_W, SRC_H) ||
+        !make_fbo(&g_fb_hi, g_t_hi, &g_rb_hi, 16, 16)) {
+        g_r3_err = "framebuffer incomplete";
+        return;
+    }
+    g_list = (R3POLY *)pVirtualAlloc(0, sizeof(R3POLY) * R3D_MAXP, 0x3000, 4);
+    g_shade_tmp = (u32 *)pVirtualAlloc(0, R3D_SHADE_ROWS * 256 * 4, 0x3000, 4);
+    for (int i = 0; i < 3; i++)
+        g_r3slot[i] = (R3SLOT *)pVirtualAlloc(0, sizeof(R3SLOT), 0x3000, 4);
+    if (!g_list || !g_shade_tmp || !g_r3slot[0] || !g_r3slot[1] || !g_r3slot[2]) {
+        g_r3_err = "out of memory";
+        return;
+    }
+    g_r3_err = "ok";
+    __sync_synchronize();
+    g_r3d_ok = 1;
+}
+
+/* A frame arrived: keep its polygons (and upload their textures) if it has any. */
+static void r3d_take(R3SLOT *s)
+{
+    g_r3_frames++;
+    g_r3_foreign = (int)s->foreign;
+    g_r3_dropped = (int)s->dropped;
+    if (!s->npolys) {
+        if (g_nlist && ++g_list_age > R3D_STALE)
+            g_nlist = 0;
+        return;
+    }
+    g_list_age = 0;
+    g_r3_mats = (int)s->nmats;
+    for (u32 m = 0; m < s->nmats; m++) {
+        for (int i = 0; i < R3D_SHADE_ROWS * 256; i++)
+            g_shade_tmp[i] = g_lut[s->shade[m][i]];
+        pglActiveTexture(GL_TEXTURE0 + 6);
+        pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, (int)m * R3D_SHADE_ROWS, 256, R3D_SHADE_ROWS,
+                         GL_BGRA, GL_UNSIGNED_BYTE, g_shade_tmp);
+        pglActiveTexture(GL_TEXTURE0 + 5);
+        for (int k = 0; k < 4; k++)
+            if (s->page_ok[m][k])
+                pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, ((int)m * 4 + k) * 256, 256, 256,
+                                 GL_LUMINANCE, GL_UNSIGNED_BYTE, s->pages[m * 4 + k]);
+    }
+    pglActiveTexture(GL_TEXTURE0);
+    u32 *d = (u32 *)g_list;
+    const u32 *src = (const u32 *)s->polys;
+    for (u32 i = 0; i < s->npolys * (sizeof(R3POLY) / 4); i++)
+        d[i] = src[i];
+    g_nlist = (int)s->npolys;
+    float zmin = 1e30f, zmax = -1e30f;
+    for (int i = 0; i < g_nlist; i++)
+        for (int k = 0; k < g_list[i].n; k++) {
+            float z = g_list[i].z[k];
+            if (z < zmin) zmin = z;
+            if (z > zmax) zmax = z;
+        }
+    g_zmin = zmin - 1.0f;
+    g_zmax = zmax + 1.0f;
+}
+
+static void r3d_polys(int persp)
+{
+    pglUniform1i(u3_persp, persp);
+    pglUniform1i(u3_hd, persp);
+    pglUniform2f(u3_zr, g_zmin, 1.0f / (g_zmax - g_zmin));
+    for (int i = 0; i < g_nlist; i++) {
+        const R3POLY *p = &g_list[i];
+        pglBegin(GL_TRIANGLE_FAN);
+        for (int k = 0; k < p->n; k++) {
+            pglTexCoord4f(p->u[k], p->v[k], (float)p->s[k], (float)p->page);
+            pglVertex4f(p->x[k], p->y[k], p->z[k], 1.0f);
+        }
+        pglEnd();
+    }
+}
+
+static void fullscreen_quad(void)
+{
+    pglBegin(GL_QUADS);
+    pglTexCoord2f(0.0f, 1.0f); pglVertex2f(-1.0f, -1.0f);
+    pglTexCoord2f(1.0f, 1.0f); pglVertex2f(1.0f, -1.0f);
+    pglTexCoord2f(1.0f, 0.0f); pglVertex2f(1.0f, 1.0f);
+    pglTexCoord2f(0.0f, 0.0f); pglVertex2f(-1.0f, 1.0f);
+    pglEnd();
+}
+
+/* Passes 1-3 for a picture of w x h output pixels; returns 1 if the composite
+ * should use them. */
+static int r3d_render(int w, int h)
+{
+    if (!g_r3d_ok || !g_r3d_on || !g_nlist || g_mode == 2)
+        return 0;
+    int ss = w * 2 <= 8192 && h * 2 <= 8192 ? 2 : 1;
+    if (w * ss != g_hi_w || h * ss != g_hi_h) {
+        g_hi_w = w * ss;
+        g_hi_h = h * ss;
+        pglActiveTexture(GL_TEXTURE0 + 4);
+        pglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_hi_w, g_hi_h, 0, GL_BGRA, GL_UNSIGNED_BYTE, 0);
+        pglActiveTexture(GL_TEXTURE0);
+        pglBindRenderbuffer(GL_RENDERBUFFER, g_rb_hi);
+        pglRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, g_hi_w, g_hi_h);
+    }
+    pglClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    pglEnable(GL_DEPTH_TEST);
+    pglDepthFunc(GL_LEQUAL);
+    pglUseProgram(g_prog3d);
+
+    pglBindFramebuffer(GL_FRAMEBUFFER, g_fb_lo);           /* 1: as the game draws it */
+    pglViewport(0, 0, SRC_W, SRC_H);
+    pglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    r3d_polys(0);
+
+    pglBindFramebuffer(GL_FRAMEBUFFER, g_fb_hi);           /* 3: high resolution */
+    pglViewport(0, 0, g_hi_w, g_hi_h);
+    pglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    r3d_polys(1);
+    pglDisable(GL_DEPTH_TEST);
+
+    pglBindFramebuffer(GL_FRAMEBUFFER, g_fb_vis);          /* 2: where it is visible */
+    pglViewport(0, 0, SRC_W, SRC_H);
+    pglUseProgram(g_progvis);
+    pglUniform1i(uv_usebg, g_hd_on && g_bg_ok);
+    fullscreen_quad();
+
+    pglBindFramebuffer(GL_FRAMEBUFFER, 0);
+    pglUseProgram(g_prog);
+    pglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return 1;
+}
+
+/* Diagnostics: HKCU\...\Discworld Noir\HD3DStatus (REG_SZ). */
+static void r3d_status(void)
+{
+    char s[200], *p = s;
+    p = put_s(p, "on="); p = put_i(p, g_r3d_on);
+    p = put_s(p, " state="); p = put_s(p, g_r3_err);
+    p = put_s(p, " frames="); p = put_i(p, g_r3_frames);
+    p = put_s(p, " polys="); p = put_i(p, g_nlist);
+    p = put_s(p, " models="); p = put_i(p, g_r3_mats);
+    p = put_s(p, " age="); p = put_i(p, g_list_age);
+    p = put_s(p, " foreign="); p = put_i(p, g_r3_foreign);
+    p = put_s(p, " dropped="); p = put_i(p, g_r3_dropped);
+    p = put_s(p, " hi="); p = put_i(p, g_hi_w); p = put_s(p, "x"); p = put_i(p, g_hi_h);
+    *p++ = 0;
+    if (g_hkey)
+        pRegSetValueExA(g_hkey, "HD3DStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
+}
+
 static int gl_init(void)
 {
     PFD pfd;
@@ -652,6 +1062,9 @@ static int gl_init(void)
     u_src = pglGetUniformLocation(g_prog, "srcSize");
     u_out = pglGetUniformLocation(g_prog, "outSize");
     u_usebg = pglGetUniformLocation(g_prog, "useBg");
+    u_use3d = pglGetUniformLocation(g_prog, "use3d");
+    pglUniform1i(pglGetUniformLocation(g_prog, "visTex"), 3);
+    pglUniform1i(pglGetUniformLocation(g_prog, "hiChar"), 4);
     pglUniform1i(pglGetUniformLocation(g_prog, "lowTex"), 1);
     pglUniform1i(pglGetUniformLocation(g_prog, "hiTex"), 2);
     pglUniform2f(u_src, (float)SRC_W, (float)SRC_H);
@@ -678,12 +1091,14 @@ static void draw(void)
     int cw = cr.right, ch = cr.bottom;
     int l = DEST_L - org.x, t = DEST_T - org.y, w = DEST_R - DEST_L, h = DEST_B - DEST_T;
     if (w <= 0 || h <= 0) { l = 0; t = 0; w = cw; h = ch; }
+    int use3d = r3d_render(w, h);
 
     pglViewport(0, 0, cw, ch);
     pglClear(GL_COLOR_BUFFER_BIT);
     pglViewport(l, ch - t - h, w, h);
     pglUniform1i(u_mode, g_mode);
     pglUniform1i(u_usebg, g_hd_on && g_bg_ok);
+    pglUniform1i(u_use3d, use3d);
     pglUniform2f(u_out, (float)w, (float)h);
     pglBegin(GL_QUADS);
     pglTexCoord2f(0.0f, 1.0f); pglVertex2f(-1.0f, -1.0f);
@@ -702,8 +1117,10 @@ static u32 __stdcall render_thread(void *arg)
         return 0;
     }
     hd_init();
+    r3d_init();
+    r3d_status();
     g_state = 2;
-    int last_mode = -1, last_hd = -1;
+    int last_mode = -1, last_hd = -1, last_r3d = -1, st_polys = -1, st_ff = -1, st_frames = 0;
     for (;;) {
         pWaitForSingleObject(g_event, 250);
         int fresh = 0;
@@ -711,16 +1128,30 @@ static u32 __stdcall render_thread(void *arg)
             g_cons = __sync_lock_test_and_set(&g_shared, g_cons) & 3;
             pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SRC_W, SRC_H, GL_BGRA, GL_UNSIGNED_BYTE,
                              g_buf[g_cons]);
+            int prev_bg = g_bg_cur;
             if (g_hd_ready && g_hd_on)
             {
                 int m = identify_movie(g_buf[g_cons]);
                 select_bg(m >= 0 ? MOVIE_ITEM + m : identify(g_buf[g_cons]));
             }
+            if (g_r3d_ok) {
+                if (g_bg_cur != prev_bg)
+                    g_nlist = 0;            /* new scene: forget the old characters */
+                r3d_take(g_r3slot[g_cons]);
+                int ff = g_r3_foreign * 7 + g_r3_dropped * 13 + g_r3_mats + g_r3d_on * 1000;
+                if (g_nlist / 50 != st_polys || ff != st_ff || ++st_frames >= 500) {
+                    st_polys = g_nlist / 50;
+                    st_ff = ff;
+                    st_frames = 0;
+                    r3d_status();
+                }
+            }
             fresh = 1;
         }
-        if (fresh || g_mode != last_mode || g_hd_on != last_hd) {
+        if (fresh || g_mode != last_mode || g_hd_on != last_hd || g_r3d_on != last_r3d) {
             last_mode = g_mode;
             last_hd = g_hd_on;
+            last_r3d = g_r3d_on;
             draw();
         }
     }
@@ -836,7 +1267,16 @@ int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 fl
     if (g_state == 0)
         start();
     if (g_state == 2 && src && convert(src, dst)) {
+        if (g_r3d_ok && r3d_cur != g_r3slot[g_prod])
+            g_r3slot[g_prod]->npolys = 0;   /* captured while 3D was off: nothing valid */
         g_prod = __sync_lock_test_and_set(&g_shared, g_prod | NEWFLAG) & 3;
+        if (g_r3d_ok && g_r3d_on) {         /* 3D polygons drawn from now on go with the next frame */
+            R3SLOT *s = g_r3slot[g_prod];
+            s->npolys = s->nmats = s->dropped = s->foreign = 0;
+            r3d_cur = s;
+        } else {
+            r3d_cur = 0;
+        }
         pSetEvent(g_event);
         return 0;
     }
@@ -858,8 +1298,11 @@ void gfx_poll(void)
     g_prev_f11 = down;
 
     int down12 = (pGetAsyncKeyState(0x7B) & 0x8000) != 0 && pGetForegroundWindow() == GAME_HWND;
-    if (down12 && !g_prev_f12) {               /* F12: HD backgrounds on/off */
-        g_hd_on = !g_hd_on;
+    if (down12 && !g_prev_f12) {   /* F12: HD backgrounds, Shift+F12: HD 3D characters */
+        if (pGetAsyncKeyState(0x10 /* VK_SHIFT */) & 0x8000)
+            g_r3d_on = !g_r3d_on;
+        else
+            g_hd_on = !g_hd_on;
         settings_save();
         pSetEvent(g_event);
     }

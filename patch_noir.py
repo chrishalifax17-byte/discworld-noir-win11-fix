@@ -145,7 +145,7 @@ def patch(data):
     # --- Fix 3: borderless scaled fullscreen -------------------------------
     patch_display(data, va_to_off, cave_va + len(code))
 
-    # --- Fixes 4 and 5: controller support and GPU upscaling ----------------
+    # --- Fixes 4-6: controller, GPU upscaling, HD 3D characters ------------
     patch_extensions(data, va_to_off, cave_va, ext)
 
     return data
@@ -156,6 +156,10 @@ PEEKMESSAGE_THUNK = 0x464B9D       # jmp [PeekMessageA IAT]; called by both mess
 PEEKMESSAGE_THUNK_ORIG = bytes.fromhex("ff25f0a45c00")
 PRESENT_CALL = 0x447315            # mov edx,[edx]; mov eax,[edx+0x14]; call eax  (primary->Blt)
 PRESENT_CALL_ORIG = bytes.fromhex("8b12" "8b4214" "ffd0")
+# The Spriter's textured triangle (0x40B31C) and quad (0x40B5DC) routines each
+# call one of two span fillers with the clipped polygon at 0x49EC04.
+SPRITER_FILLER_CALLS = ((0x40B5BC, 0x40C218), (0x40B5D2, 0x40BA00),
+                        (0x40B8C1, 0x40C218), (0x40B8D7, 0x40BA00))
 
 
 def load_ext():
@@ -181,8 +185,16 @@ def patch_extensions(data, va_to_off, cave_va, ext):
     present = va_to_off(PRESENT_CALL)
     if bytes(data[present:present + 7]) != PRESENT_CALL_ORIG:
         sys.exit("Frame Blt call differs; not patching.")
+    filler_calls = []
+    for site, target in SPRITER_FILLER_CALLS:
+        off = va_to_off(site)
+        if bytes(data[off:off + 5]) != b"\xe8" + struct.pack("<i", target - (site + 5)):
+            sys.exit(f"3D polygon filler call at {site:#x} differs; not patching.")
+        filler_calls.append((off, site, ext.HOOK3D_A if target == 0x40C218 else ext.HOOK3D_B))
     boff = va_to_off(ext.BASE)
     data[boff:boff + len(ext.BLOB)] = ext.BLOB
+    for off, site, hook in filler_calls:      # Fix 6: capture 3D character polygons
+        data[off:off + 5] = b"\xe8" + struct.pack("<i", hook - (site + 5))
     data[thunk:thunk + 6] = b"\xe9" + struct.pack("<i", ext.HOOK - (PEEKMESSAGE_THUNK + 5)) + b"\x90"
     data[present:present + 7] = (b"\xe8" + struct.pack("<i", ext.PRESENT - (PRESENT_CALL + 5))
                                  + b"\x90\x90")

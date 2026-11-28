@@ -151,7 +151,7 @@ stdcall arguments:
 - If the GL setup fails, `gfx_present` calls the original `Blt`.
 
 Section layout after patching: `+0x0000` small caves, `+0x0200` compiled code (about
-9 KB), `+0xE000` `.bss`, `+0x10000` the 72 × 256 KB script stacks.
+23 KB), `+0xE000` `.bss`, `+0x10000` the 72 × 256 KB script stacks.
 
 ### HD backgrounds
 
@@ -199,9 +199,63 @@ subtitles the game draws over the movie stay intact.
 
 With the Sharp filter and an HD background or movie frame loaded, pixels that don't match
 the original (the 3D characters, sprites and text) get extra sharpening:
-`col + 0.9 × (lanczos − mitchell)`, clamped and weighted by the mismatch mask. True
-high-resolution characters would mean replacing the game's software 3D renderer; that is
-not done.
+`col + 0.9 × (lanczos − mitchell)`, clamped and weighted by the mismatch mask. Where the
+HD 3D characters below are drawn, they replace this.
+
+### HD 3D characters
+
+The "Spriter" renders 3D characters in software straight into the 640×432 work buffer
+(`[0x4772f4]`, pitch 640; set up by `0x4066f8` → `0x409938`), with a 32-bit depth buffer
+at `[0x49ec00]`. Per model: `0x40f1f8` transforms vertices into 28-byte records
+(`sx, sy, view z, K/z, …, clip flags`), and `0x40e724` walks the mesh parts. Part types
+0/1 (colour tri/quad) and 2/3 ("solid") go through `0x40ae58`/`0x40b0a4` to `0x40cbb0`,
+which only halves the pixels under it: these are the shadow meshes. Types 4/5 (textured
+tri/quad, `0x40fa04`/`0x4100d0`) call `0x40b31c`/`0x40b5dc`. Those fill one global
+polygon record at `0x49ec04`, clip it (`0x407744`) and call a span filler: `0x40c218`,
+or `0x40ba00` when `[0x472da4]` is 0 (it is 1). Record layout, 8 vertices max:
+
+| Offset | Contents |
+|---|---|
+| `+0x14` | texture page 0–3 |
+| `+0x18` | vertex count |
+| `+0x1c` | `u8[8]` shade row |
+| `+0x2c`, `+0x4c` | `float[8]` screen x, y (work-buffer pixels) |
+| `+0x6c` | `float[8]` view-space depth, interpolated linearly for the z test |
+| `+0x8c`, `+0xac` | `float[8]` texel u, v (0–256) |
+
+The fillers are affine. A texel is `page[(u>>16) + (v>>16)*256]` from 256×256 8-bit pages
+at `[0x49ebd0] + page*0x10000` (index 0 = transparent). Its colour is
+`shades[shade*256 + texel]` from a 22-row table of 16-bit colours at `0x49bfd0`. The FPU
+runs in truncate mode, so pixel *p* of a span is filled when `left < p ≤ right`, i.e.
+sampled at x = *p*, and row *r* at about y = *r* + 0.5.
+
+Capture ([controller/noir3d.c](controller/noir3d.c)): the four calls to the fillers
+(`0x40b5bc`, `0x40b5d2`, `0x40b8c1`, `0x40b8d7`) go to two stubs that save all registers,
+copy the record into the capture slot of the frame being drawn and jump to the original
+filler. On the first polygon of each model (keyed by texture base) in a frame, the slot
+also gets that model's shade table and, per page used, the 64 KB page. Up to 3,000
+polygons and 4 models per frame. This is plain memory copying on the game's thread, with no
+FPU or system calls. Slots belong to the frame triple buffer: `gfx_present` publishes a
+slot with its frame and hands the next one to the capture code.
+
+Redraw (render thread, `r3d_*` in [controller/noirgfx.c](controller/noirgfx.c)), using
+framebuffer objects:
+
+1. **lo** (640×432 + depth): the polygons exactly as the game draws them (w = 1, nearest
+   texel, stepped shade), giving what the game's picture should contain.
+2. **hi** (2× the output picture + depth): the same polygons with w = view depth, so
+   texturing is perspective-correct, a manual bilinear filter over the palette-resolved
+   texels (alpha from transparent texels) and shade rows blended smoothly.
+3. **vis** (640×432): per game texel, `g` = the game's pixel is exactly (within one
+   neighbouring texel) the colour **lo** predicts and is not the scene background, and
+   `r` = the same thing dilated by a texel where **lo** has no coverage. Anything the game
+   draws over a character, such as scenery occluders, text or the cursor, fails the test.
+4. The composite adds `hi` (premultiplied, alpha = coverage, so the 2× supersampling
+   anti-aliases edges) weighted by `vis.r`. With an HD background, game character pixels
+   outside the HD silhouette (`vis.g × (1 − hi.a)`) are replaced by the background.
+
+A frame without polygons keeps the previous list for 50 frames; a new background clears
+it. Shift+F12 toggles (`HD3D` in the settings key); `HD3DStatus` has the counters.
 
 ## 6. CD check (not patched)
 

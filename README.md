@@ -40,6 +40,19 @@ game to cycle them; your choice is remembered:
 This works on gameplay, menus and cutscenes. If OpenGL can't start, the game falls back to
 the plain stretch.
 
+### HD 3D characters (Shift+F12)
+
+Lewton and the other 3D characters are redrawn by your graphics card at full screen
+resolution instead of being stretched from 640×432. The game's own 3D renderer still runs,
+but every polygon it draws is copied, then redrawn sharp and anti-aliased, with the
+original textures smoothly filtered and correct perspective. Scenery, text and the cursor
+in front of a character still cover it, because the sharp version is only shown where
+the game's own picture shows the character. Shadows stay as the game draws them.
+
+It needs no extra files. Press **Shift+F12** to turn it on or off (remembered; it's on by
+default). It is off with the Pixels filter. If it can't start, the game looks as before and
+`HKEY_CURRENT_USER\SOFTWARE\Perfect Entertainment\Discworld Noir\HD3DStatus` says why.
+
 ### Optional: AI-upscaled HD backgrounds and cutscenes (F12)
 
 The game's 306 background paintings and all 83 cutscenes (13,414 frames) can be extracted
