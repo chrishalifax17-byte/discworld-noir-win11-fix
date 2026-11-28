@@ -14,7 +14,8 @@
  *   Left trigger ...... hold for slow cursor
  *   A / Right trigger . left click   (walk / look / talk / select)
  *   B ................. right click  (notebook / cancel)
- *   X ................. double click (run)
+ *   X / Right bumper .. double click (run)
+ *   Y ................. F1
  *   Start / Back ...... Esc          (game menu / skip)
  *
  * Build: see build.sh (produces noirpad_blob.py used by patch_noir.py).
@@ -67,7 +68,16 @@ struct padstate {
     u16 prev;
     u8 prev_rt;
     int acc_x, acc_y;
+    int dbl_pending;
+    u32 dbl_at;
 };
+
+/* The game's WM_LBUTTONDOWN handler starts a script process that waits the
+ * double-click time and then fires a single-click event; WM_LBUTTONDBLCLK kills
+ * that process (via its lock) before firing the double-click event.  So the
+ * second half of a double click must arrive after that process has started,
+ * as it does with a real mouse, or the late single click overrides it. */
+#define DBLCLICK_DELAY_MS 120
 #define ST ((struct padstate *)0x5D6F00)
 
 #define XB_DUP    0x0001
@@ -76,9 +86,11 @@ struct padstate {
 #define XB_DRIGHT 0x0008
 #define XB_START  0x0010
 #define XB_BACK   0x0020
+#define XB_RB     0x0200
 #define XB_A      0x1000
 #define XB_B      0x2000
 #define XB_X      0x4000
+#define XB_Y      0x8000
 
 #define WM_KEYDOWN      0x100
 #define WM_KEYUP        0x101
@@ -116,10 +128,10 @@ static u32 cursor_lparam(void)
     return ((u32)(p.y & 0xFFFF) << 16) | (u32)(p.x & 0xFFFF);
 }
 
-static void key(u32 vk)
+static void key(u32 vk, u32 scan)
 {
-    post(WM_KEYDOWN, vk, 0x00010001u);
-    post(WM_KEYUP, vk, 0xC0010001u);
+    post(WM_KEYDOWN, vk, 0x00000001u | (scan << 16));
+    post(WM_KEYUP, vk, 0xC0000001u | (scan << 16));
 }
 
 /* Stick value -> signed speed 0..1000 with deadzone and a squared curve. */
@@ -221,14 +233,21 @@ void __cdecl pad_poll(void)
         post(WM_RBUTTONDOWN, 2, lp);
     if (up & XB_B)
         post(WM_RBUTTONUP, 0, lp);
-    if (down & XB_X) {
+    if ((down & (XB_X | XB_RB)) && !s->dbl_pending) {
         post(WM_LBUTTONDOWN, 1, lp);
         post(WM_LBUTTONUP, 0, lp);
+        s->dbl_pending = 1;
+        s->dbl_at = now + DBLCLICK_DELAY_MS;
+    }
+    if (s->dbl_pending && (int)(now - s->dbl_at) >= 0) {
         post(WM_LBUTTONDBLCLK, 1, lp);
         post(WM_LBUTTONUP, 0, lp);
+        s->dbl_pending = 0;
     }
     if (down & (XB_START | XB_BACK))
-        key(0x1B);
+        key(0x1B, 0x01);          /* VK_ESCAPE */
+    if (down & XB_Y)
+        key(0x70, 0x3B);          /* VK_F1 */
 
     s->prev = st.buttons;
     s->prev_rt = (u8)rt;

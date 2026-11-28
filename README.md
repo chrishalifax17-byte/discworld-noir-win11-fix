@@ -21,7 +21,8 @@ software:
 | Left trigger (hold) | Slow, precise cursor |
 | A or right trigger | Left click: walk, look, talk, select |
 | B | Right click: notebook / cancel |
-| X | Double click: run |
+| X or right bumper (RB) | Double click: run |
+| Y | F1 |
 | Start or Back | Esc: game menu / skip |
 
 The mouse and keyboard keep working alongside the controller.
