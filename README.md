@@ -27,6 +27,43 @@ software:
 
 The mouse and keyboard keep working alongside the controller.
 
+And it replaces the blocky 640×432 stretch with **GPU upscaling filters**. Press **F11** in
+game to cycle them; your choice is remembered:
+
+| Filter | Look |
+|---|---|
+| Sharp (default) | Lanczos upscaling with anti-ringing: crisp, clean edges |
+| Smooth | Soft bicubic (Mitchell) |
+| Pixels | Original sharp pixels (nearest neighbour) |
+| CRT | Scanlines and an aperture-grille mask |
+
+This works on gameplay, menus and cutscenes. If OpenGL can't start, the game falls back to
+the plain stretch.
+
+### Optional: AI-upscaled HD backgrounds (F12)
+
+The game's 306 background paintings can be extracted from your own copy, upscaled 4× with
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN), and shown in game in place of the
+originals. Characters, text and effects stay as the game draws them; each pixel that still
+shows the original background is replaced by the HD version, with soft edges. Press **F12**
+to toggle (remembered). Scenes without an HD version, the city map and cutscenes look as
+before.
+
+No upscaled art is included here. You build it from your own game files:
+
+1. Build the extractor: `gcc -O2 -static -o noir_extract.exe remaster/noir_extract.c -lz`
+   (MSYS2 UCRT64, for example).
+2. Download `realesrgan-ncnn-vulkan-20220424-windows.zip` from the Real-ESRGAN v0.2.5.0
+   release and unzip it.
+3. Run (about 40 minutes on a modern GPU, about 1.1 GB):
+
+   ```bat
+   powershell -ExecutionPolicy Bypass -File remaster\make_hd_backgrounds.ps1 -GameDir "C:\DiscNoir" -RealEsrgan "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" -Extractor ".\noir_extract.exe"
+   ```
+
+If HD backgrounds don't appear, the game writes a diagnostic line to
+`HKEY_CURRENT_USER\SOFTWARE\Perfect Entertainment\Discworld Noir\HDStatus`.
+
 See [TECHNICAL.md](TECHNICAL.md) for the reverse-engineering details.
 
 **This repository contains no game files.** You need your own installed copy of the game.
@@ -55,7 +92,7 @@ This patch does **not** remove or bypass copy protection.
    the game folder (next to `tin3_dxd.exe`).
 
 2. **Patch the executable** (a backup is saved as `tin3_dxd.exe.orig`). Keep
-   `noirpad_blob.py` in the same folder as `patch_noir.py`:
+   `noirext_blob.py` in the same folder as `patch_noir.py`:
 
    ```bat
    py -3 patch_noir.py "C:\DiscNoir\tin3_dxd.exe"

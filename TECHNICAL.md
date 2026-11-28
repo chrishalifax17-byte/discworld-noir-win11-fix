@@ -111,13 +111,13 @@ registers and jumps on to the real `PeekMessageA`.
 
 `pad_poll` is written in C ([controller/noirpad.c](controller/noirpad.c)), compiled
 freestanding for i386 and linked at `0x5d6200` inside `.noirstk`
-([controller/build.sh](controller/build.sh) generates `noirpad_blob.py`). It:
+([controller/build.sh](controller/build.sh) generates `noirext_blob.py`). It:
 
 - calls only functions the game already imports, through its IAT (`GetModuleHandleA`,
   `GetProcAddress`, `GetCursorPos`, `SetCursorPos`, `PostMessageA`,
   `GetForegroundWindow`, `timeGetTime`), and resolves `LoadLibraryA` and
   `XInputGetState` (`xinput1_4` / `1_3` / `9_1_0`) at runtime;
-- keeps its state in the zero-filled tail of the section's first page (`0x5d6f00`);
+- keeps its state in `.bss`, linked into the zero-filled part of the section (`0x5e4000`);
 - moves the real cursor with `SetCursorPos`, time-based and clamped to the picture
   rectangle, so the game's own mouse code (and the display patch's mapping) applies;
 - posts `WM_LBUTTON*` / `WM_RBUTTON*` / `WM_LBUTTONDBLCLK` / `WM_KEYDOWN VK_ESCAPE` to the
@@ -126,7 +126,58 @@ freestanding for i386 and linked at `0x5d6200` inside `.noirstk`
 - only acts while the game window has focus, and polls a disconnected controller at
   most once a second, since XInput is slow on empty slots.
 
-## 5. CD check (not patched)
+## 5. GPU upscaling filters
+
+Every frame, including movie frames, reaches the window through one call in `0x4472ec`:
+`primary->Blt(&dest_rect, backbuffer, NULL, DDBLT_ASYNC, NULL)` at `0x447315`
+(`mov edx,[edx]; mov eax,[edx+0x14]; call eax`). The patch turns those 7 bytes into
+`call gfx_present` ([controller/noirgfx.c](controller/noirgfx.c)), which takes the same
+stdcall arguments:
+
+- The first call resolves Win32/GDI/OpenGL by name, reads the saved filter from
+  `HKCU\SOFTWARE\Perfect Entertainment\Discworld Noir\Filter` and starts a render thread.
+  The thread creates an OpenGL context on the game window (pixel format, context,
+  GLSL 1.10 program, 640×432 texture, vsync). Rendering on its own thread keeps
+  driver code off the game's script-coroutine stacks.
+- Each frame, `gfx_present` locks the back buffer and converts it to BGRA through a
+  65,536-entry lookup table, writes it into a triple buffer, and signals the thread.
+  With dolomite, `Lock` describes a 32-bit surface whose rows hold the game's 16-bit
+  pixels, so the 16-bit masks come from `GetPixelFormat`, with RGB565 as the fallback.
+- The thread uploads the newest frame and draws it into the aspect-correct `dest_rect`
+  from the display patch, using one fragment shader. Sharp is a 4×4 Lanczos-2 with
+  min/max anti-ringing clamping; Smooth is Mitchell–Netravali bicubic; Pixels is
+  nearest; CRT is Lanczos plus a scanline beam profile, an RGB mask and vignetting.
+- `gfx_poll`, called from the controller hook, cycles the filter on F11 and saves it.
+- If the GL setup fails, `gfx_present` calls the original `Blt`.
+
+Section layout after patching: `+0x0000` small caves, `+0x0200` compiled code (about
+9 KB), `+0xE000` `.bss`, `+0x10000` the 72 × 256 KB script stacks.
+
+### HD backgrounds
+
+Noir backgrounds are 640×432 uncompressed RGB565 blocks (draw type `0x08`/`0x48`; ScummVM
+`t3WrtAll`). They are referenced by 16-byte `IMAGE` records (`w, h, anioffX, anioffY,
+hImgBits, isRLE, colorFlags`) inside the LZSS-compressed scene files. `hImgBits` is
+`file index << 25 | offset`, and the file index comes from the `index` file.
+[remaster/noir_extract.c](remaster/noir_extract.c) decompresses each scene (a port of
+ScummVM's `noir/lzss.cpp`), scans for screen-sized non-RLE `IMAGE` records whose pixels lie
+in the same file, and writes them as PNG.
+
+[remaster/make_index.py](remaster/make_index.py) records 256 sample pixels per background on
+a 16×16 grid, expanded from 565 exactly as the renderer expands the game's frame, in
+`remaster/index.bin`.
+
+At runtime the render thread compares each new frame's sample points with every
+background, which is an exact-equality score. It takes the best above 80 of 256, with
+hysteresis. When the background changes it decodes `sd/<name>.png` and the upscaled
+`hd/<name>.png` with GDI+ into texture units 1 and 2, the HD one mipmapped. Paths are built
+from the game's HD path (`0x5b9d4c`) because the game changes its current directory during
+the CD check. In the shader, each source texel that equals the original background (within
+2%) counts as background. The bilinear blend of those matches becomes the mix factor
+between the filtered frame and the HD texture, so sprites, the 3D characters, text, fades and
+other overlays fall back to the normal path.
+
+## 6. CD check (not patched)
 
 If `CD Path` isn't set, `0x440320` scans drive letters C–Z for `DRIVE_CDROM` and looks
 for the disc's `volume` file. A mounted `.iso` satisfies this. The launcher created by

@@ -100,8 +100,10 @@ def patch(data):
     last_end = max(va + max(vs, rs) for vs, va, rs, _ in sections)
     new_rva = align(last_end, sect_align)
     cave_va = IMAGE_BASE + new_rva
-    stacks_va = cave_va + 0x1000
-    vsize = 0x1000 + (NUM_SLOTS + 1) * (1 << STACK_SHIFT)
+    # Section layout: +0x0000 small caves, +0x0200 compiled extension code,
+    # +0xE000 extension variables (.bss), +0x10000 script-process stacks.
+    stacks_va = cave_va + EXT_REGION
+    vsize = EXT_REGION + (NUM_SLOTS + 1) * (1 << STACK_SHIFT)
 
     # --- Fix 1: per-process stacks --------------------------------------
     code = bytearray()
@@ -121,7 +123,8 @@ def patch(data):
     jmp_from = cave_va + len(code) + 5
     code += b"\xe9" + struct.pack("<i", RETURN_VA - jmp_from)  # jmp back
 
-    raw_size = align(max(len(code), 0x800), file_align)   # caves + controller code
+    ext = load_ext()
+    raw_size = align(ext.BASE - cave_va + len(ext.BLOB), file_align)   # caves + extension code
     raw_ptr = align(len(data), file_align)
     data += b"\0" * (raw_ptr - len(data))
     data += code + b"\0" * (raw_size - len(code))
@@ -142,34 +145,47 @@ def patch(data):
     # --- Fix 3: borderless scaled fullscreen -------------------------------
     patch_display(data, va_to_off, cave_va + len(code))
 
-    # --- Fix 4: Xbox / XInput controller support ---------------------------
-    patch_controller(data, va_to_off, cave_va)
+    # --- Fixes 4 and 5: controller support and GPU upscaling ----------------
+    patch_extensions(data, va_to_off, cave_va, ext)
 
     return data
 
 
+EXT_REGION = 0x10000               # caves + extension code + .bss, before the stacks
 PEEKMESSAGE_THUNK = 0x464B9D       # jmp [PeekMessageA IAT]; called by both message loops
 PEEKMESSAGE_THUNK_ORIG = bytes.fromhex("ff25f0a45c00")
+PRESENT_CALL = 0x447315            # mov edx,[edx]; mov eax,[edx+0x14]; call eax  (primary->Blt)
+PRESENT_CALL_ORIG = bytes.fromhex("8b12" "8b4214" "ffd0")
 
 
-def patch_controller(data, va_to_off, cave_va):
-    """Copy the compiled controller code (controller/noirpad.c) into the patch
-    section and route the PeekMessageA thunk through it."""
+def load_ext():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
-        from noirpad_blob import BASE, HOOK, BLOB
+        import noirext_blob
     except ImportError:
-        sys.exit("noirpad_blob.py is missing - keep it next to patch_noir.py.")
-    if BASE != cave_va + 0x200:
-        sys.exit(f"Controller code was built for {BASE:#x}, section is at {cave_va:#x}.")
-    if BASE + len(BLOB) > cave_va + 0x800:
-        sys.exit("Controller code is too large for the patch section.")
-    off = va_to_off(PEEKMESSAGE_THUNK)
-    if bytes(data[off:off + 6]) != PEEKMESSAGE_THUNK_ORIG:
+        sys.exit("noirext_blob.py is missing - keep it next to patch_noir.py.")
+    return noirext_blob
+
+
+def patch_extensions(data, va_to_off, cave_va, ext):
+    """Copy the compiled extension code (controller/noirpad.c, controller/noirgfx.c)
+    into the patch section, route the PeekMessageA thunk through the controller
+    hook and the frame Blt through the GPU presenter."""
+    if ext.BASE != cave_va + 0x200 or ext.BSS + 0x2000 > cave_va + EXT_REGION:
+        sys.exit(f"Extension code was built for {ext.BASE:#x}, section is at {cave_va:#x}.")
+    if ext.BASE + len(ext.BLOB) > ext.BSS:
+        sys.exit("Extension code is too large for the patch section.")
+    thunk = va_to_off(PEEKMESSAGE_THUNK)
+    if bytes(data[thunk:thunk + 6]) != PEEKMESSAGE_THUNK_ORIG:
         sys.exit("PeekMessageA thunk differs; not patching.")
-    boff = va_to_off(BASE)
-    data[boff:boff + len(BLOB)] = BLOB
-    data[off:off + 6] = b"\xe9" + struct.pack("<i", HOOK - (PEEKMESSAGE_THUNK + 5)) + b"\x90"
+    present = va_to_off(PRESENT_CALL)
+    if bytes(data[present:present + 7]) != PRESENT_CALL_ORIG:
+        sys.exit("Frame Blt call differs; not patching.")
+    boff = va_to_off(ext.BASE)
+    data[boff:boff + len(ext.BLOB)] = ext.BLOB
+    data[thunk:thunk + 6] = b"\xe9" + struct.pack("<i", ext.HOOK - (PEEKMESSAGE_THUNK + 5)) + b"\x90"
+    data[present:present + 7] = (b"\xe8" + struct.pack("<i", ext.PRESENT - (PRESENT_CALL + 5))
+                                 + b"\x90\x90")
 
 
 # Addresses used by the display patch (see TECHNICAL.md).

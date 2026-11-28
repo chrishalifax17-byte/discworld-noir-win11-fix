@@ -21,18 +21,12 @@
  * Build: see build.sh (produces noirpad_blob.py used by patch_noir.py).
  */
 
-typedef unsigned int   u32;
-typedef unsigned short u16;
-typedef short          s16;
-typedef unsigned char  u8;
+#include "noirext.h"
 
 typedef struct { u32 packet; u16 buttons; u8 lt, rt; s16 lx, ly, rx, ry; } XSTATE;
 typedef struct { int x, y; } POINT32;
 
 /* Game import address table entries (tin3_dxd.exe, image base 0x400000). */
-typedef void *(__stdcall *GetModuleHandleA_t)(const char *);
-typedef void *(__stdcall *GetProcAddress_t)(void *, const char *);
-typedef void *(__stdcall *LoadLibraryA_t)(const char *);
 typedef int   (__stdcall *GetCursorPos_t)(POINT32 *);
 typedef int   (__stdcall *SetCursorPos_t)(int, int);
 typedef int   (__stdcall *PostMessageA_t)(void *, u32, u32, u32);
@@ -40,24 +34,15 @@ typedef void *(__stdcall *GetForegroundWindow_t)(void);
 typedef u32   (__stdcall *timeGetTime_t)(void);
 
 #define IAT(addr, type) (*(type *)(addr))
-#define pGetModuleHandleA    IAT(0x5CA3D0, GetModuleHandleA_t)
-#define pGetProcAddress      IAT(0x5CA3C4, GetProcAddress_t)
 #define pGetCursorPos        IAT(0x5CA46C, GetCursorPos_t)
 #define pSetCursorPos        IAT(0x5CA4B8, SetCursorPos_t)
 #define pPostMessageA        IAT(0x5CA4E8, PostMessageA_t)
 #define pGetForegroundWindow IAT(0x5CA458, GetForegroundWindow_t)
 #define pTimeGetTime         IAT(0x5CA424, timeGetTime_t)
 
-/* Game globals. */
-#define GAME_HWND (*(void *volatile *)0x5BDF90)
-#define DEST_L    (*(volatile int *)0x5BDF7C)   /* picture rectangle, screen coords */
-#define DEST_T    (*(volatile int *)0x5BDF80)
-#define DEST_R    (*(volatile int *)0x5BDF84)
-#define DEST_B    (*(volatile int *)0x5BDF88)
-
 typedef u32 (__stdcall *XInputGetState_t)(u32, XSTATE *);
 
-/* Persistent state in the zero-filled tail of the .noirstk section's first page. */
+/* Persistent state (.bss in the zero-filled part of the .noirstk section). */
 struct padstate {
     int inited;
     XInputGetState_t get;
@@ -78,7 +63,8 @@ struct padstate {
  * second half of a double click must arrive after that process has started,
  * as it does with a real mouse, or the late single click overrides it. */
 #define DBLCLICK_DELAY_MS 120
-#define ST ((struct padstate *)0x5D6F00)
+static struct padstate g_pad;
+#define ST (&g_pad)
 
 #define XB_DUP    0x0001
 #define XB_DDOWN  0x0002
@@ -100,20 +86,25 @@ struct padstate {
 #define WM_RBUTTONDOWN  0x204
 #define WM_RBUTTONUP    0x205
 
+/* Resolve a function from a DLL, loading the DLL if it isn't loaded yet. */
+void *ext_proc(const char *dll, const char *name)
+{
+    static LoadLibraryA_t load;
+    if (!load)
+        load = (LoadLibraryA_t)pGetProcAddress(pGetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    void *h = pGetModuleHandleA(dll);
+    if (!h && load)
+        h = load(dll);
+    return h ? pGetProcAddress(h, name) : 0;
+}
+
 static void init(struct padstate *s)
 {
     static const char *const dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
-    void *k32 = pGetModuleHandleA("kernel32.dll");
-    LoadLibraryA_t load = (LoadLibraryA_t)pGetProcAddress(k32, "LoadLibraryA");
     s->inited = 1;
     s->last_ms = pTimeGetTime();
-    if (!load)
-        return;
-    for (int i = 0; i < 3 && !s->get; i++) {
-        void *x = load(dlls[i]);
-        if (x)
-            s->get = (XInputGetState_t)pGetProcAddress(x, "XInputGetState");
-    }
+    for (int i = 0; i < 3 && !s->get; i++)
+        s->get = (XInputGetState_t)ext_proc(dlls[i], "XInputGetState");
 }
 
 static void post(u32 msg, u32 wp, u32 lp)
@@ -158,6 +149,7 @@ void __cdecl pad_poll(void)
     struct padstate *s = ST;
     XSTATE st;
 
+    gfx_poll();
     if (!s->inited)
         init(s);
     if (!s->get)

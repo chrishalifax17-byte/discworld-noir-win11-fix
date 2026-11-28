@@ -9,3 +9,7 @@
 *.mus
 *.txt
 __pycache__/
+# HD background work files (never commit game art)
+*.png
+index.bin
+remaster/out/
