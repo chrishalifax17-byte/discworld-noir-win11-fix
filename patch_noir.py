@@ -145,7 +145,7 @@ def patch(data):
     # --- Fix 3: borderless scaled fullscreen -------------------------------
     patch_display(data, va_to_off, cave_va + len(code))
 
-    # --- Fixes 4-6: controller, GPU upscaling, HD 3D characters ------------
+    # --- Fixes 4-7: controller, GPU upscaling, HD 3D characters, HD text ----
     patch_extensions(data, va_to_off, cave_va, ext)
 
     return data
@@ -160,6 +160,10 @@ PRESENT_CALL_ORIG = bytes.fromhex("8b12" "8b4214" "ffd0")
 # call one of two span fillers with the clipped polygon at 0x49EC04.
 SPRITER_FILLER_CALLS = ((0x40B5BC, 0x40C218), (0x40B5D2, 0x40BA00),
                         (0x40B8C1, 0x40C218), (0x40B8D7, 0x40BA00))
+# DrawObject (0x423524) calls the pixel writer for each object through a table
+# indexed by draw type; types 0x05 and 0x45 are text (unclipped / clipped).
+DRAW_TYPE_TABLE = 0x47F5E4
+TEXT_WRITERS = ((0x05, 0x4163BA), (0x45, 0x41640D))
 
 
 def load_ext():
@@ -191,10 +195,18 @@ def patch_extensions(data, va_to_off, cave_va, ext):
         if bytes(data[off:off + 5]) != b"\xe8" + struct.pack("<i", target - (site + 5)):
             sys.exit(f"3D polygon filler call at {site:#x} differs; not patching.")
         filler_calls.append((off, site, ext.HOOK3D_A if target == 0x40C218 else ext.HOOK3D_B))
+    text_entries = []
+    for dtype, writer in TEXT_WRITERS:
+        off = va_to_off(DRAW_TYPE_TABLE + dtype * 4)
+        if struct.unpack_from("<I", data, off)[0] != writer:
+            sys.exit(f"Text writer entry for draw type {dtype:#x} differs; not patching.")
+        text_entries.append((off, ext.HOOKTXT_A if dtype == 0x05 else ext.HOOKTXT_B))
     boff = va_to_off(ext.BASE)
     data[boff:boff + len(ext.BLOB)] = ext.BLOB
     for off, site, hook in filler_calls:      # Fix 6: capture 3D character polygons
         data[off:off + 5] = b"\xe8" + struct.pack("<i", hook - (site + 5))
+    for off, hook in text_entries:            # Fix 7: capture letters for HD text
+        struct.pack_into("<I", data, off, hook)
     data[thunk:thunk + 6] = b"\xe9" + struct.pack("<i", ext.HOOK - (PEEKMESSAGE_THUNK + 5)) + b"\x90"
     data[present:present + 7] = (b"\xe8" + struct.pack("<i", ext.PRESENT - (PRESENT_CALL + 5))
                                  + b"\x90\x90")

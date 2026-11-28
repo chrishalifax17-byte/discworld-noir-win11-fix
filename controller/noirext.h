@@ -46,4 +46,22 @@ typedef struct {
 } R3SLOT;
 extern R3SLOT *volatile r3d_cur;
 
+/* HD text: letters drawn in one frame (noirtext.c). */
+#define TX_MAXG   768               /* letter draws per frame */
+#define TX_MAXDIM 128               /* largest letter bitmap handled */
+#define TX_POOL   (TX_MAXG * 512)   /* 16-bit pixels per frame */
+typedef struct {
+    s16 x, y;                       /* letter origin in the 640x432 frame */
+    u16 w, h;
+    u32 src;                        /* game's bitmap pointer: identifies the letter */
+    u32 off;                        /* first pixel in px[] */
+    u16 base, colour;               /* pixels equal to base are drawn in colour */
+} TXGLYPH;
+typedef struct {
+    u32 n, used, dropped;
+    TXGLYPH g[TX_MAXG];
+    u16 px[TX_POOL];
+} TXSLOT;
+extern TXSLOT *volatile txt_cur;
+
 #endif

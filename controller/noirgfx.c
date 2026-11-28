@@ -83,6 +83,7 @@ WAPI(void, glDisable, u32);
 WAPI(void, glDepthFunc, u32);
 WAPI(void, glTexCoord4f, float, float, float, float);
 WAPI(void, glVertex4f, float, float, float, float);
+WAPI(void, glBlendFunc, u32, u32);
 /* GL 2.0 (via wglGetProcAddress) */
 WAPI(u32, glCreateShader, u32);
 WAPI(void, glShaderSource, u32, int, const char *const *, const int *);
@@ -107,6 +108,8 @@ WAPI(void, glBindRenderbuffer, u32, u32);
 WAPI(void, glRenderbufferStorage, u32, u32, int, int);
 WAPI(void, glFramebufferRenderbuffer, u32, u32, u32, u32);
 WAPI(u32, glCheckFramebufferStatus, u32);
+WAPI(void, glMultiTexCoord2f, u32, float, float);
+WAPI(void, glUniform1f, int, float);
 /* HD backgrounds: file access and GDI+ PNG decoding */
 WAPI(void *, CreateFileA, const char *, u32, u32, void *, u32, u32, void *);
 WAPI(int, ReadFile, void *, void *, u32, u32 *, void *);
@@ -156,6 +159,9 @@ static volatile int g_hd_on = 1;    /* HD backgrounds enabled (F12) */
 static volatile int g_r3d_on = 1;   /* HD 3D characters enabled (Shift+F12) */
 static volatile int g_r3d_ok;       /* render thread has set up the 3D redraw */
 static R3SLOT *g_r3slot[3];         /* polygon capture, one per frame slot */
+static volatile int g_txt_on = 1;   /* HD text enabled (Shift+F11) */
+static volatile int g_txt_ok;       /* render thread has set up HD text */
+static TXSLOT *g_txslot[3];         /* letter capture, one per frame slot */
 
 #define NEWFLAG 4u
 
@@ -180,6 +186,7 @@ static int resolve_all(void)
     R("opengl32.dll", glVertex2f); R("opengl32.dll", glEnable);
     R("opengl32.dll", glDisable); R("opengl32.dll", glDepthFunc);
     R("opengl32.dll", glTexCoord4f); R("opengl32.dll", glVertex4f);
+    R("opengl32.dll", glBlendFunc);
 #undef R
     return 1;
 }
@@ -228,16 +235,20 @@ static void settings_open(void)
         size = 4;
         if (pRegQueryValueExA(g_hkey, "HD3D", 0, &type, &v, &size) == 0 && type == 4)
             g_r3d_on = v != 0;
+        size = 4;
+        if (pRegQueryValueExA(g_hkey, "HDText", 0, &type, &v, &size) == 0 && type == 4)
+            g_txt_on = v != 0;
     }
 }
 
 static void settings_save(void)
 {
-    u32 v = (u32)g_mode, hd = g_hd_on ? 1 : 0, r3 = g_r3d_on ? 1 : 0;
+    u32 v = (u32)g_mode, hd = g_hd_on ? 1 : 0, r3 = g_r3d_on ? 1 : 0, tx = g_txt_on ? 1 : 0;
     if (g_hkey) {
         pRegSetValueExA(g_hkey, "Filter", 0, 4 /* REG_DWORD */, &v, 4);
         pRegSetValueExA(g_hkey, "HDBackgrounds", 0, 4, &hd, 4);
         pRegSetValueExA(g_hkey, "HD3D", 0, 4, &r3, 4);
+        pRegSetValueExA(g_hkey, "HDText", 0, 4, &tx, 4);
     }
 }
 
@@ -259,6 +270,8 @@ static const char fs_src[] =
     "uniform sampler2D visTex;\n"     /* HD 3D: r = show HD character, g = game pixel is character */
     "uniform sampler2D hiChar;\n"     /* HD 3D: characters redrawn at output resolution */
     "uniform int use3d;\n"
+    "uniform sampler2D txtMask;\n"    /* HD text: game texels showing a letter */
+    "uniform int useTxt;\n"
     "varying vec2 uv;\n"
     "vec3 texel(vec2 p) {\n"
     "  p = clamp(p, vec2(0.0), srcSize - 1.0);\n"
@@ -324,6 +337,8 @@ static const char fs_src[] =
     "    }\n"
     "    if (m > 0.0) col = mix(col, texture2D(hiTex, uv).rgb, m);\n"
     "  }\n"
+    "  if (useTxt != 0 && useBg != 0)\n"      /* hide the low-res letters under the HD ones */
+    "    col = mix(col, texture2D(hiTex, uv).rgb, texture2D(txtMask, uv).r);\n"
     "  if (use3d != 0) {\n"
     "    vec4 vis = texture2D(visTex, uv);\n"
     "    vec4 hc = texture2D(hiChar, uv);\n"     /* premultiplied colour, alpha = coverage */
@@ -367,7 +382,7 @@ static u32 compile(u32 type, const char *src)
 /* ---- render thread ---- */
 static void *g_dc;
 static u32 g_prog, g_tex, g_tex_low, g_tex_hi;
-static int u_mode, u_src, u_out, u_usebg, u_use3d;
+static int u_mode, u_src, u_out, u_usebg, u_use3d, u_usetxt;
 
 /* ---- HD backgrounds ---- */
 #define GL_TEXTURE0 0x84C0
@@ -806,6 +821,7 @@ static int resolve_fbo(void)
     G(glGenFramebuffers); G(glBindFramebuffer); G(glFramebufferTexture2D);
     G(glGenRenderbuffers); G(glBindRenderbuffer); G(glRenderbufferStorage);
     G(glFramebufferRenderbuffer); G(glCheckFramebufferStatus);
+    G(glMultiTexCoord2f); G(glUniform1f);
 #undef G
     return pglActiveTexture != 0;
 }
@@ -1031,6 +1047,289 @@ static void r3d_status(void)
         pRegSetValueExA(g_hkey, "HD3DStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
 }
 
+/* ---- HD text ----
+ * noirtext.c records every letter the game draws this frame (position, 16-bit
+ * pixels, base and text colour).  The render thread keeps a list of letters on
+ * screen: new ones are added, and every letter is checked against the frame
+ * each time (most of its pixels must still be there exactly), so text that
+ * isn't redrawn every frame stays, and text that has gone is dropped.  The
+ * letters go into an atlas and are drawn over the picture at output
+ * resolution: the letter's shape is the bilinear blend of its coverage cut at
+ * one half, anti-aliased over one screen pixel, which turns the pixel steps
+ * into smooth outlines.  Where the game's frame no longer shows a letter's
+ * pixel (the cursor, something in front) that part isn't drawn.  With an HD
+ * background, the game's own low-res letters underneath are replaced by the
+ * background (mask pass) so they don't show as a blurry halo. */
+#define TX_ATLAS 1024
+#define GL_BLEND 0x0BE2
+
+typedef struct { s16 x, y; u16 w, h; u32 src; u32 off; int ax, ay; } TXLIVE;
+static TXLIVE *g_tl[2];
+static u32 *g_tpx[2];               /* resolved BGRA pixels for g_tl[] */
+static int g_tcur, g_ntl;
+static u32 *g_atlas;
+static u32 g_prog_txt, g_t_atlas, g_t_tmask, g_fb_tmask;
+static int ut_mask, ut_flip;
+static int g_tx_capt, g_tx_drop;
+static const char *g_tx_err = "init";
+
+static const char vstxt_src[] =
+    "#version 110\n"
+    "uniform float flip;\n"           /* 1: mask FBO (row 0 at the bottom), -1: screen */
+    "varying vec4 g;\n"               /* letter texel x, y; atlas origin x, y */
+    "varying vec2 org;\n"             /* letter origin in the frame */
+    "void main() {\n"
+    "  g = gl_MultiTexCoord0;\n"
+    "  org = gl_MultiTexCoord1.xy;\n"
+    "  gl_Position = vec4(gl_Vertex.x / 320.0 - 1.0, flip * (gl_Vertex.y / 216.0 - 1.0), 0.0, 1.0);\n"
+    "}\n";
+
+static const char fstxt_src[] =
+    "#version 110\n"
+    "uniform sampler2D atlas;\n"      /* premultiplied letter pixels, 1-texel clear border */
+    "uniform sampler2D tex;\n"        /* the game's frame */
+    "uniform vec2 srcSize;\n"
+    "uniform int mask;\n"
+    "varying vec4 g;\n"
+    "varying vec2 org;\n"
+    "vec4 at(vec2 t) { return texture2D(atlas, (g.zw + t + 0.5) / 1024.0); }\n"
+    "float covered(vec2 t) {\n"       /* the frame doesn't show this letter pixel */
+    "  vec4 a = at(t);\n"
+    "  if (a.a < 0.5) return 0.0;\n"
+    "  vec3 d = abs(texture2D(tex, (org + t + 0.5) / srcSize).rgb - a.rgb);\n"
+    "  return max(d.r, max(d.g, d.b)) < 0.01 ? 0.0 : 1.0;\n"
+    "}\n"
+    "void main() {\n"
+    "  if (mask != 0) {\n"            /* game texels that show a letter pixel */
+    "    vec2 t = floor(g.xy);\n"
+    "    if (at(t).a < 0.5 || covered(t) > 0.5) discard;\n"
+    "    gl_FragColor = vec4(1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  vec2 p = g.xy - 0.5, b = floor(p), f = p - b;\n"
+    "  float o = max(max(covered(b), covered(b + vec2(1.0, 0.0))), max(covered(b + vec2(0.0, 1.0)), covered(b + vec2(1.0, 1.0))));\n"
+    "  if (o > 0.5) discard;\n"
+    /* Cubic B-spline over 4x4 texels: a smooth reconstruction of the letter.
+     * Two layers - the fill (text-colour pixels, alpha 255) and the rest of the
+     * letter (outline/shadow, alpha 254) - are each cut at one half, so both the
+     * outer edge and the fill/outline boundary become smooth curves. */
+    "  vec2 f2 = f * f, f3 = f2 * f;\n"
+    "  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;\n"
+    "  vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0, w3 = f3 / 6.0;\n"
+    "  float cov = 0.0, fil = 0.0, ow = 0.0, fw = 0.0;\n"
+    "  vec3 oc = vec3(0.0), fc = vec3(0.0);\n"
+    "  for (int j = 0; j < 4; j++) {\n"
+    "    float wy = j == 0 ? w0.y : (j == 1 ? w1.y : (j == 2 ? w2.y : w3.y));\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "      float w = wy * (i == 0 ? w0.x : (i == 1 ? w1.x : (i == 2 ? w2.x : w3.x)));\n"
+    "      vec4 a = at(b + vec2(float(i) - 1.0, float(j) - 1.0));\n"
+    "      if (a.a > 0.5) {\n"
+    "        cov += w;\n"
+    "        if (a.a > 0.998) { fil += w; fc += a.rgb * w; fw += w; }\n"
+    "        else { oc += a.rgb * w; ow += w; }\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  if (cov < 0.01) discard;\n"
+    "  fc = fw > 0.0 ? fc / fw : oc / max(ow, 1e-4);\n"
+    "  oc = ow > 0.0 ? oc / ow : fc;\n"
+    "  float e = clamp(0.4 * length(fwidth(g.xy)), 0.02, 0.4);\n"   /* ~one output pixel */
+    "  float a = smoothstep(0.5 - e, 0.5 + e, cov);\n"
+    "  vec3 col = mix(oc, fc, smoothstep(0.5 - e, 0.5 + e, fil));\n"
+    "  gl_FragColor = vec4(col * a, a);\n"
+    "}\n";
+
+static void txt_status(void);
+
+static void txt_init(void)
+{
+    g_prog_txt = link(vstxt_src, fstxt_src);
+    if (!g_prog_txt) { g_tx_err = "shader"; return; }
+    pglUseProgram(g_prog_txt);
+    pglUniform1i(pglGetUniformLocation(g_prog_txt, "atlas"), 9);
+    pglUniform1i(pglGetUniformLocation(g_prog_txt, "tex"), 0);
+    pglUniform2f(pglGetUniformLocation(g_prog_txt, "srcSize"), (float)SRC_W, (float)SRC_H);
+    ut_mask = pglGetUniformLocation(g_prog_txt, "mask");
+    ut_flip = pglGetUniformLocation(g_prog_txt, "flip");
+    pglUseProgram(g_prog);
+    make_tex(&g_t_tmask, 8, SRC_W, SRC_H, GL_RGBA8, GL_BGRA, 1);
+    make_tex(&g_t_atlas, 9, TX_ATLAS, TX_ATLAS, GL_RGBA8, GL_BGRA, 0);
+    pglActiveTexture(GL_TEXTURE0);
+    pglBindTexture(GL_TEXTURE_2D, g_tex);
+    if (!make_fbo(&g_fb_tmask, g_t_tmask, 0, SRC_W, SRC_H)) { g_tx_err = "framebuffer incomplete"; return; }
+    for (int i = 0; i < 2; i++) {
+        g_tl[i] = (TXLIVE *)pVirtualAlloc(0, sizeof(TXLIVE) * TX_MAXG, 0x3000, 4);
+        g_tpx[i] = (u32 *)pVirtualAlloc(0, TX_POOL * 4, 0x3000, 4);
+        if (!g_tl[i] || !g_tpx[i]) { g_tx_err = "out of memory"; return; }
+    }
+    g_atlas = (u32 *)pVirtualAlloc(0, TX_ATLAS * TX_ATLAS * 4, 0x3000, 4);
+    for (int i = 0; i < 3; i++)
+        g_txslot[i] = (TXSLOT *)pVirtualAlloc(0, sizeof(TXSLOT), 0x3000, 4);
+    if (!g_atlas || !g_txslot[0] || !g_txslot[1] || !g_txslot[2]) { g_tx_err = "out of memory"; return; }
+    g_tx_err = "ok";
+    __sync_synchronize();
+    g_txt_ok = 1;
+}
+
+/* Does the frame still show (most of) this letter? */
+static int txt_valid(const TXLIVE *t, const u32 *px, const u32 *frame)
+{
+    int seen = 0, match = 0;
+    for (int j = 0; j < t->h; j++) {
+        int fy = t->y + j;
+        if (fy < 0 || fy >= SRC_H)
+            continue;
+        for (int i = 0; i < t->w; i++) {
+            int fx = t->x + i;
+            u32 c = px[j * t->w + i];
+            if (!c || fx < 0 || fx >= SRC_W)
+                continue;
+            seen++;
+            match += ((frame[fy * SRC_W + fx] ^ c) & 0xFFFFFF) == 0;
+        }
+    }
+    return seen > 0 && match * 2 >= seen;
+}
+
+/* A frame arrived: update the list of letters on screen and the atlas. */
+static void txt_take(TXSLOT *s, const u32 *frame)
+{
+    int nx = g_tcur ^ 1, n = 0;
+    TXLIVE *out = g_tl[nx];
+    u32 *opx = g_tpx[nx], used = 0;
+    g_tx_capt = (int)s->n;
+    g_tx_drop = (int)s->dropped;
+    for (u32 i = 0; i < s->n && n < TX_MAXG; i++) {        /* letters drawn this frame */
+        const TXGLYPH *g = &s->g[i];
+        u32 np = (u32)g->w * g->h;
+        if (used + np > TX_POOL)
+            break;
+        TXLIVE *t = &out[n];
+        t->x = g->x; t->y = g->y; t->w = g->w; t->h = g->h; t->src = g->src; t->off = used;
+        for (u32 k = 0; k < np; k++) {
+            u16 p = s->px[g->off + k];
+            opx[used + k] = p == 0xF81F ? 0 : p == g->base ? g_lut[g->colour] : g_lut[p] - 0x01000000u;
+        }
+        if (txt_valid(t, opx + used, frame)) {
+            used += np;
+            n++;
+        }
+    }
+    int fresh = n;
+    TXLIVE *old = g_tl[g_tcur];
+    for (int j = 0; j < g_ntl && n < TX_MAXG; j++) {       /* letters still on screen */
+        const TXLIVE *o = &old[j];
+        int dup = 0;
+        for (int i = 0; i < fresh && !dup; i++)
+            dup = out[i].src == o->src && out[i].x == o->x && out[i].y == o->y;
+        u32 np = (u32)o->w * o->h;
+        if (dup || used + np > TX_POOL || !txt_valid(o, g_tpx[g_tcur] + o->off, frame))
+            continue;
+        out[n] = *o;
+        out[n].off = used;
+        for (u32 k = 0; k < np; k++)
+            opx[used + k] = g_tpx[g_tcur][o->off + k];
+        used += np;
+        n++;
+    }
+    g_tcur = nx;
+    /* shelf-pack the atlas, each letter with a two-texel clear border */
+    int ax = 0, ay = 0, rowh = 0, keep = 0;
+    for (int i = 0; i < n; i++) {
+        TXLIVE *t = &out[i];
+        int bw = t->w + 4, bh = t->h + 4;
+        if (ax + bw > TX_ATLAS) { ax = 0; ay += rowh; rowh = 0; }
+        if (ay + bh > TX_ATLAS)
+            break;
+        t->ax = ax + 2;
+        t->ay = ay + 2;
+        for (int y = 0; y < bh; y++)
+            for (int x = 0; x < bw; x++) {
+                int gx = x - 2, gy = y - 2;
+                g_atlas[(ay + y) * TX_ATLAS + ax + x] =
+                    gx >= 0 && gy >= 0 && gx < t->w && gy < t->h ? opx[t->off + gy * t->w + gx] : 0;
+            }
+        ax += bw;
+        if (bh > rowh) rowh = bh;
+        keep = i + 1;
+    }
+    g_ntl = keep;
+    int rows = ay + rowh;
+    if (rows > 0) {
+        pglActiveTexture(GL_TEXTURE0 + 9);
+        pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TX_ATLAS, rows, GL_BGRA, GL_UNSIGNED_BYTE, g_atlas);
+        pglActiveTexture(GL_TEXTURE0);
+    }
+}
+
+static void txt_quads(void)
+{
+    for (int i = 0; i < g_ntl; i++) {
+        const TXLIVE *t = &g_tl[g_tcur][i];
+        float x0 = (float)t->x - 1.5f, y0 = (float)t->y - 1.5f;
+        float x1 = (float)(t->x + t->w) + 1.5f, y1 = (float)(t->y + t->h) + 1.5f;
+        float w = (float)t->w + 1.5f, h = (float)t->h + 1.5f, ax = (float)t->ax, ay = (float)t->ay;
+        pglBegin(GL_QUADS);
+        pglMultiTexCoord2f(GL_TEXTURE0 + 1, (float)t->x, (float)t->y);
+        pglTexCoord4f(-1.5f, -1.5f, ax, ay); pglVertex2f(x0, y0);
+        pglTexCoord4f(w, -1.5f, ax, ay);     pglVertex2f(x1, y0);
+        pglTexCoord4f(w, h, ax, ay);         pglVertex2f(x1, y1);
+        pglTexCoord4f(-1.5f, h, ax, ay);     pglVertex2f(x0, y1);
+        pglEnd();
+    }
+}
+
+static int txt_active(void)
+{
+    return g_txt_ok && g_txt_on && g_ntl && g_mode != 2;
+}
+
+/* Mask pass: which game texels show a letter pixel (used to hide the low-res text). */
+static int txt_mask(void)
+{
+    if (!txt_active())
+        return 0;
+    pglBindFramebuffer(GL_FRAMEBUFFER, g_fb_tmask);
+    pglViewport(0, 0, SRC_W, SRC_H);
+    pglClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    pglClear(GL_COLOR_BUFFER_BIT);
+    pglUseProgram(g_prog_txt);
+    pglUniform1i(ut_mask, 1);
+    pglUniform1f(ut_flip, 1.0f);
+    txt_quads();
+    pglBindFramebuffer(GL_FRAMEBUFFER, 0);
+    pglUseProgram(g_prog);
+    pglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return 1;
+}
+
+/* The letters themselves, over the picture (viewport = picture rectangle). */
+static void txt_draw(void)
+{
+    pglUseProgram(g_prog_txt);
+    pglUniform1i(ut_mask, 0);
+    pglUniform1f(ut_flip, -1.0f);
+    pglEnable(GL_BLEND);
+    pglBlendFunc(1 /* GL_ONE */, 0x0303 /* GL_ONE_MINUS_SRC_ALPHA */);
+    txt_quads();
+    pglDisable(GL_BLEND);
+    pglUseProgram(g_prog);
+}
+
+/* Diagnostics: HKCU\...\Discworld Noir\HDTextStatus (REG_SZ). */
+static void txt_status(void)
+{
+    char s[160], *p = s;
+    p = put_s(p, "on="); p = put_i(p, g_txt_on);
+    p = put_s(p, " state="); p = put_s(p, g_tx_err);
+    p = put_s(p, " letters="); p = put_i(p, g_ntl);
+    p = put_s(p, " drawn="); p = put_i(p, g_tx_capt);
+    p = put_s(p, " dropped="); p = put_i(p, g_tx_drop);
+    *p++ = 0;
+    if (g_hkey)
+        pRegSetValueExA(g_hkey, "HDTextStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
+}
+
 static int gl_init(void)
 {
     PFD pfd;
@@ -1075,6 +1374,8 @@ static int gl_init(void)
     u_out = pglGetUniformLocation(g_prog, "outSize");
     u_usebg = pglGetUniformLocation(g_prog, "useBg");
     u_use3d = pglGetUniformLocation(g_prog, "use3d");
+    u_usetxt = pglGetUniformLocation(g_prog, "useTxt");
+    pglUniform1i(pglGetUniformLocation(g_prog, "txtMask"), 8);
     pglUniform1i(pglGetUniformLocation(g_prog, "visTex"), 3);
     pglUniform1i(pglGetUniformLocation(g_prog, "hiChar"), 4);
     pglUniform1i(pglGetUniformLocation(g_prog, "lowTex"), 1);
@@ -1104,6 +1405,7 @@ static void draw(void)
     int l = DEST_L - org.x, t = DEST_T - org.y, w = DEST_R - DEST_L, h = DEST_B - DEST_T;
     if (w <= 0 || h <= 0) { l = 0; t = 0; w = cw; h = ch; }
     int use3d = r3d_render(w, h);
+    int usetxt = txt_mask();
 
     pglViewport(0, 0, cw, ch);
     pglClear(GL_COLOR_BUFFER_BIT);
@@ -1111,6 +1413,7 @@ static void draw(void)
     pglUniform1i(u_mode, g_mode);
     pglUniform1i(u_usebg, g_hd_on && g_bg_ok);
     pglUniform1i(u_use3d, use3d);
+    pglUniform1i(u_usetxt, usetxt);
     pglUniform2f(u_out, (float)w, (float)h);
     pglBegin(GL_QUADS);
     pglTexCoord2f(0.0f, 1.0f); pglVertex2f(-1.0f, -1.0f);
@@ -1118,6 +1421,8 @@ static void draw(void)
     pglTexCoord2f(1.0f, 0.0f); pglVertex2f(1.0f, 1.0f);
     pglTexCoord2f(0.0f, 0.0f); pglVertex2f(-1.0f, 1.0f);
     pglEnd();
+    if (usetxt)
+        txt_draw();
     pSwapBuffers(g_dc);
 }
 
@@ -1131,8 +1436,10 @@ static u32 __stdcall render_thread(void *arg)
     hd_init();
     r3d_init();
     r3d_status();
+    txt_init();
+    txt_status();
     g_state = 2;
-    int last_mode = -1, last_hd = -1, last_r3d = -1, st_polys = -1, st_ff = -1, st_frames = 0;
+    int last_mode = -1, last_hd = -1, last_r3d = -1, last_txt = -1, st_txt = -1, st_polys = -1, st_ff = -1, st_frames = 0;
     for (;;) {
         pWaitForSingleObject(g_event, 250);
         int fresh = 0;
@@ -1158,12 +1465,21 @@ static u32 __stdcall render_thread(void *arg)
                     r3d_status();
                 }
             }
+            if (g_txt_ok) {
+                txt_take(g_txslot[g_cons], g_buf[g_cons]);
+                int tf = g_ntl / 20 + g_tx_drop * 1000 + g_txt_on * 100000;
+                if (tf != st_txt) {
+                    st_txt = tf;
+                    txt_status();
+                }
+            }
             fresh = 1;
         }
-        if (fresh || g_mode != last_mode || g_hd_on != last_hd || g_r3d_on != last_r3d) {
+        if (fresh || g_mode != last_mode || g_hd_on != last_hd || g_r3d_on != last_r3d || g_txt_on != last_txt) {
             last_mode = g_mode;
             last_hd = g_hd_on;
             last_r3d = g_r3d_on;
+            last_txt = g_txt_on;
             draw();
         }
     }
@@ -1279,6 +1595,8 @@ int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 fl
     if (g_state == 0)
         start();
     if (g_state == 2 && src && convert(src, dst)) {
+        if (g_txt_ok && txt_cur != g_txslot[g_prod])
+            g_txslot[g_prod]->n = 0;        /* captured while HD text was off */
         if (g_r3d_ok && r3d_cur != g_r3slot[g_prod])
             g_r3slot[g_prod]->npolys = 0;   /* captured while 3D was off: nothing valid */
         g_prod = __sync_lock_test_and_set(&g_shared, g_prod | NEWFLAG) & 3;
@@ -1288,6 +1606,13 @@ int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 fl
             r3d_cur = s;
         } else {
             r3d_cur = 0;
+        }
+        if (g_txt_ok && g_txt_on) {         /* letters drawn from now on go with the next frame */
+            TXSLOT *t = g_txslot[g_prod];
+            t->n = t->used = t->dropped = 0;
+            txt_cur = t;
+        } else {
+            txt_cur = 0;
         }
         pSetEvent(g_event);
         return 0;
@@ -1302,8 +1627,11 @@ void gfx_poll(void)
     if (g_state != 2 || !pGetAsyncKeyState)
         return;
     int down = (pGetAsyncKeyState(0x7A) & 0x8000) != 0 && pGetForegroundWindow() == GAME_HWND;
-    if (down && !g_prev_f11) {
-        g_mode = (g_mode + 1) % NUM_FILTERS;
+    if (down && !g_prev_f11) {   /* F11: next filter, Shift+F11: HD text */
+        if (pGetAsyncKeyState(0x10 /* VK_SHIFT */) & 0x8000)
+            g_txt_on = !g_txt_on;
+        else
+            g_mode = (g_mode + 1) % NUM_FILTERS;
         settings_save();
         pSetEvent(g_event);
     }

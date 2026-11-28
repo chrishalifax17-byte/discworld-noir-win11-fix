@@ -151,7 +151,7 @@ stdcall arguments:
 - If the GL setup fails, `gfx_present` calls the original `Blt`.
 
 Section layout after patching: `+0x0000` small caves, `+0x0200` compiled code (about
-23 KB), `+0xE000` `.bss`, `+0x10000` the 72 × 256 KB script stacks.
+31 KB), `+0xE000` `.bss`, `+0x10000` the 72 × 256 KB script stacks.
 
 ### HD backgrounds
 
@@ -260,6 +260,40 @@ framebuffer objects:
 
 A frame without polygons keeps the previous list for 50 frames; a new background clears
 it. Shift+F12 toggles (`HD3D` in the settings key); `HD3DStatus` has the counters.
+
+### HD text
+
+Text is a chain of objects, one per character, whose images are small 16-bit bitmaps:
+`0xF81F` is transparent, and pixels equal to the font's base colour (`[0x5c8f10]`) are
+replaced by the text colour. `DrawObject` (`0x423524`, object in `eax`/`ebp`) looks up the
+pixel writer in a table indexed by draw type, `[type*4 + 0x47f5e4]`. Text is type `0x05`
+(writer `0x4163ba`) or `0x45` with clipping (`0x41640d`); for these it loads the text colour
+from `[obj+0x08]` into `ebx`. The game's object layout is: `+0x00` flags (type in the low
+byte), `+0x0c` width, `+0x10` height (already reduced by the bottom clip), `+0x14` image
+handle, `+0x1c/+0x20/+0x24/+0x28` left/right/top/bottom clip, and `+0x2c/+0x2e` the clipped
+x/y. At the writer call, `esi` points at the letter's pixels.
+
+Capture ([controller/noirtext.c](controller/noirtext.c)): the two table entries point at
+stubs that save all registers and record the letter's origin (clipped x/y minus the
+left/top clip), size, pixels, base colour and text colour into the frame's capture slot,
+then jump to the original writer. A letter drawn once per dirty rectangle is recorded once.
+
+Redraw (`txt_*` in [controller/noirgfx.c](controller/noirgfx.c)): text is often not
+redrawn every frame, so the render thread keeps a list of letters on screen. Each frame,
+the newly drawn letters and the previous ones are kept only if at least half of their
+opaque pixels still match the frame exactly. The letters go into a 1024×1024 atlas, each
+with a two-texel clear border; fill pixels (text colour) get alpha 255 and other letter
+pixels (outline/shadow) 254. Then:
+
+1. **mask** (640×432): game texels that show a letter pixel. With an HD background, the
+   composite replaces them by the background, so the low-res letters don't show as a halo.
+2. The letters are drawn over the picture with premultiplied blending. A cubic B-spline
+   over 4×4 texels reconstructs coverage of the whole letter and of its fill, and each is
+   cut at one half with an edge about one output pixel wide (`fwidth`). The outer edge and
+   the fill/outline boundary both become smooth curves. Where any texel of the 2×2
+   footprint isn't shown by the frame (cursor or anything in front), nothing is drawn.
+
+Shift+F11 toggles (`HDText` in the settings key); `HDTextStatus` has the counters.
 
 ## 6. CD check (not patched)
 

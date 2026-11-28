@@ -53,6 +53,18 @@ It needs no extra files. Press **Shift+F12** to turn it on or off (remembered; i
 default). It is off with the Pixels filter. If it can't start, the game looks as before and
 `HKEY_CURRENT_USER\SOFTWARE\Perfect Entertainment\Discworld Noir\HD3DStatus` says why.
 
+### HD text (Shift+F11)
+
+Subtitles, conversation choices and hover labels are redrawn sharp at full screen
+resolution. Every letter the game draws is copied and rebuilt with smooth, curved outlines,
+keeping its colour and dark outline, instead of being stretched from the 640×432 picture.
+The cursor or anything else in front of the text still shows. Where the scene has an HD
+background, the game's own blurry letters underneath are removed.
+
+It needs no extra files. Press **Shift+F11** to turn it on or off (remembered; it's on by
+default). It is off with the Pixels filter. If it can't start, text looks as before and
+`HKEY_CURRENT_USER\SOFTWARE\Perfect Entertainment\Discworld Noir\HDTextStatus` says why.
+
 ### Optional: AI-upscaled HD backgrounds and cutscenes (F12)
 
 The game's 306 background paintings and all 83 cutscenes (13,414 frames) can be extracted
