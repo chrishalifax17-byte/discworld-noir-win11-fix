@@ -77,7 +77,11 @@ and shown in game in place of the originals:
   get extra sharpening so they don't look soft next to it.
 - **Cutscenes** are upscaled 2×. The renderer recognises each movie frame as it plays and
   shows the HD frame instead. Subtitles and the game's own audio are unaffected.
-- Press **F12** to toggle both (remembered). The city map looks as before.
+- **Menu art** (the F1 game menu, title-screen buttons and animation layers, icons,
+  notebook entries) is upscaled 4× too, and drawn in place of the original wherever the
+  game shows it. Any other 2D picture can be added the same way (`-ArtSources *` upscales
+  all ~11,600 of them, which takes hours).
+- Press **F12** to toggle all of them (remembered). The city map looks as before.
 
 No upscaled art is included here. You build it from your own game files:
 
@@ -87,10 +91,11 @@ No upscaled art is included here. You build it from your own game files:
 2. Download `realesrgan-ncnn-vulkan-20220424-windows.zip` from the Real-ESRGAN v0.2.5.0
    release and unzip it.
 3. Run it. Backgrounds take about 40 minutes and 1.1 GB; adding `-Movies` takes about 45
-   more minutes and 7 GB:
+   more minutes and 7 GB, and `-Art` (menu art) about an hour and 250 MB. Close the game
+   while it runs, since it shares the graphics card:
 
    ```bat
-   powershell -ExecutionPolicy Bypass -File remaster\make_hd_backgrounds.ps1 -GameDir "C:\DiscNoir" -RealEsrgan "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" -Extractor ".\noir_extract.exe" -BmvDecoder ".\bmv_extract.exe" -Movies
+   powershell -ExecutionPolicy Bypass -File remaster\make_hd_backgrounds.ps1 -GameDir "C:\DiscNoir" -RealEsrgan "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" -Extractor ".\noir_extract.exe" -BmvDecoder ".\bmv_extract.exe" -Movies -Art
    ```
 
 If HD backgrounds don't appear, the game writes a diagnostic line to

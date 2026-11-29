@@ -109,6 +109,7 @@ WAPI(void, glRenderbufferStorage, u32, u32, int, int);
 WAPI(void, glFramebufferRenderbuffer, u32, u32, u32, u32);
 WAPI(u32, glCheckFramebufferStatus, u32);
 WAPI(void, glMultiTexCoord2f, u32, float, float);
+WAPI(void, glMultiTexCoord4f, u32, float, float, float, float);
 WAPI(void, glUniform1f, int, float);
 /* HD backgrounds: file access and GDI+ PNG decoding */
 WAPI(void *, CreateFileA, const char *, u32, u32, void *, u32, u32, void *);
@@ -821,7 +822,7 @@ static int resolve_fbo(void)
     G(glGenFramebuffers); G(glBindFramebuffer); G(glFramebufferTexture2D);
     G(glGenRenderbuffers); G(glBindRenderbuffer); G(glRenderbufferStorage);
     G(glFramebufferRenderbuffer); G(glCheckFramebufferStatus);
-    G(glMultiTexCoord2f); G(glUniform1f);
+    G(glMultiTexCoord2f); G(glMultiTexCoord4f); G(glUniform1f);
 #undef G
     return pglActiveTexture != 0;
 }
@@ -1107,8 +1108,9 @@ static const char fstxt_src[] =
     "    return;\n"
     "  }\n"
     "  vec2 p = g.xy - 0.5, b = floor(p), f = p - b;\n"
-    "  float o = max(max(covered(b), covered(b + vec2(1.0, 0.0))), max(covered(b + vec2(0.0, 1.0)), covered(b + vec2(1.0, 1.0))));\n"
-    "  if (o > 0.5) discard;\n"
+    "  float o = mix(mix(covered(b), covered(b + vec2(1.0, 0.0)), f.x),\n"
+    "                mix(covered(b + vec2(0.0, 1.0)), covered(b + vec2(1.0, 1.0)), f.x), f.y);\n"
+    "  if (o > 0.999) discard;\n"
     /* Cubic B-spline over 4x4 texels: a smooth reconstruction of the letter.
      * Two layers - the fill (text-colour pixels, alpha 255) and the rest of the
      * letter (outline/shadow, alpha 254) - are each cut at one half, so both the
@@ -1136,6 +1138,7 @@ static const char fstxt_src[] =
     "  float e = clamp(0.4 * length(fwidth(g.xy)), 0.02, 0.4);\n"   /* ~one output pixel */
     "  float a = smoothstep(0.5 - e, 0.5 + e, cov);\n"
     "  vec3 col = mix(oc, fc, smoothstep(0.5 - e, 0.5 + e, fil));\n"
+    "  a *= 1.0 - o;\n"   /* soft cut-out where something covers the letter */
     "  gl_FragColor = vec4(col * a, a);\n"
     "}\n";
 
@@ -1285,10 +1288,27 @@ static int txt_active(void)
 }
 
 /* Mask pass: which game texels show a letter pixel (used to hide the low-res text). */
+static int spr_active(void);
+static void spr_quads(int mask);
+
+/* Overlay mask pass: which game texels show a letter, so the composite can hide
+ * the low-res letters.  HD pictures don't use it: their outline is cut from the
+ * original's own shape, and the original underneath keeps overlapping pictures
+ * (notebook strips) from showing a dark seam where both edges are soft.  The
+ * return value says whether any overlay (letters or pictures) is to be drawn. */
 static int txt_mask(void)
 {
-    if (!txt_active())
+    int tx = txt_active(), sp = spr_active();
+    if (!tx && !sp)
         return 0;
+    pglBindFramebuffer(GL_FRAMEBUFFER, g_fb_tmask);
+    pglViewport(0, 0, SRC_W, SRC_H);
+    pglClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    pglClear(GL_COLOR_BUFFER_BIT);
+    pglBindFramebuffer(GL_FRAMEBUFFER, 0);
+    pglClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    if (!tx)
+        return 1;
     pglBindFramebuffer(GL_FRAMEBUFFER, g_fb_tmask);
     pglViewport(0, 0, SRC_W, SRC_H);
     pglClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1328,6 +1348,417 @@ static void txt_status(void)
     *p++ = 0;
     if (g_hkey)
         pRegSetValueExA(g_hkey, "HDTextStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
+}
+
+/* ---- HD 2D art (menus, notebook, icons, animation layers) ----
+ * noirsprite.c records every picture the game draws this frame (image handle,
+ * position, size).  The first time a handle is seen, a loader thread decodes
+ * remaster\sprites\sd\<handle>.png (the original) and hd\<handle>.png (AI
+ * upscaled); handles without files are remembered as missing.  Like letters,
+ * pictures that are still on screen (at least half of their opaque pixels
+ * match the frame exactly) are kept between frames.  Each is drawn over the
+ * picture at output resolution from the HD image, only where the game's frame
+ * still shows the original pixel, with its outline cut smoothly from the
+ * original's coverage.  The overlay mask (shared with HD text) hides the
+ * low-res picture underneath when an HD background is shown.  F12 toggles it
+ * with the other AI-upscaled art. */
+#define SPC_BITS 13
+#define SPC_N (1 << SPC_BITS)
+#define SPL_MAX 512
+#define SPQ_N 1024
+#define SP_BUDGET (640u << 20)      /* bytes of HD textures kept */
+enum { SPC_EMPTY, SPC_QUEUED, SPC_DECODED, SPC_READY, SPC_MISSING };
+typedef struct {
+    u32 handle;
+    volatile int state;
+    int w, h, hw, hh;
+    u32 *sd, *hd;                   /* decoded pixels (hd freed after upload) */
+    u32 t_sd, t_hd;
+    int last;                       /* frame it was last drawn */
+} SPCACHE;
+typedef struct { s16 x, y; u16 w, h; int c; } SPLIVE;
+
+WAPI(void, glDeleteTextures, int, const u32 *);
+WAPI(int, VirtualFree, void *, u32, u32);
+static SPCACHE *g_spc;
+static SPLIVE *g_spl[2];
+static int g_spl_cur, g_nspl, g_sp_frame, g_sp_ready, g_sp_drawn;
+static u32 g_sp_bytes;
+static volatile u32 *g_spq, g_spq_head, g_spq_tail;   /* render -> loader */
+static volatile u32 *g_spd, g_spd_head, g_spd_tail;   /* loader -> render */
+static void *g_sp_event;
+static u32 g_prog_spr;
+static int us_mask, us_flip;
+static volatile int g_spr_ok;
+static SPSLOT *g_spslot[3];
+static const char *g_sp_err = "init";
+
+static const char vsspr_src[] =
+    "#version 110\n"
+    "uniform float flip;\n"
+    "varying vec2 t;\n"               /* original texel coordinate */
+    "varying vec4 o;\n"               /* origin x, y; size w, h */
+    "void main() {\n"
+    "  t = gl_MultiTexCoord0.xy;\n"
+    "  o = gl_MultiTexCoord1;\n"
+    "  gl_Position = vec4(gl_Vertex.x / 320.0 - 1.0, flip * (gl_Vertex.y / 216.0 - 1.0), 0.0, 1.0);\n"
+    "}\n";
+
+static const char fsspr_src[] =
+    "#version 110\n"
+    "uniform sampler2D sdTex;\n"      /* original picture (alpha 0 = transparent) */
+    "uniform sampler2D hdTex;\n"      /* AI-upscaled picture */
+    "uniform sampler2D tex;\n"        /* the game's frame */
+    "uniform vec2 srcSize;\n"
+    "uniform int mask;\n"
+    "varying vec2 t;\n"
+    "varying vec4 o;\n"
+    "vec4 sd(vec2 p) {\n"
+    "  if (p.x < 0.0 || p.y < 0.0 || p.x >= o.z || p.y >= o.w) return vec4(0.0);\n"
+    "  return texture2D(sdTex, (p + 0.5) / o.zw);\n"
+    "}\n"
+    "float covered(vec2 p) {\n"       /* the frame doesn't show this picture pixel */
+    "  vec4 a = sd(p);\n"
+    "  if (a.a < 0.5) return 0.0;\n"
+    "  vec3 d = abs(texture2D(tex, (o.xy + p + 0.5) / srcSize).rgb - a.rgb);\n"
+    "  return max(d.r, max(d.g, d.b)) < 0.01 ? 0.0 : 1.0;\n"
+    "}\n"
+    "void main() {\n"
+    "  if (mask != 0) {\n"
+    "    vec2 q = floor(t);\n"
+    "    if (sd(q).a < 0.5 || covered(q) > 0.5) discard;\n"
+    "    gl_FragColor = vec4(1.0);\n"
+    "    return;\n"
+    "  }\n"
+    "  vec2 p = t - 0.5, b = floor(p), f = p - b;\n"
+    "  float occ = mix(mix(covered(b), covered(b + vec2(1.0, 0.0)), f.x),\n"
+    "                mix(covered(b + vec2(0.0, 1.0)), covered(b + vec2(1.0, 1.0)), f.x), f.y);\n"
+    "  if (occ > 0.999) discard;\n"
+    "  vec2 f2 = f * f, f3 = f2 * f;\n"   /* cubic B-spline coverage of the original */
+    "  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;\n"
+    "  vec2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0, w3 = f3 / 6.0;\n"
+    "  float cov = 0.0;\n"
+    "  for (int j = 0; j < 4; j++) {\n"
+    "    float wy = j == 0 ? w0.y : (j == 1 ? w1.y : (j == 2 ? w2.y : w3.y));\n"
+    "    for (int i = 0; i < 4; i++)\n"
+    "      cov += wy * (i == 0 ? w0.x : (i == 1 ? w1.x : (i == 2 ? w2.x : w3.x)))\n"
+    "             * step(0.5, sd(b + vec2(float(i) - 1.0, float(j) - 1.0)).a);\n"
+    "  }\n"
+    "  float e = clamp(0.4 * length(fwidth(t)), 0.02, 0.4);\n"
+    "  float a = smoothstep(0.5 - e, 0.5 + e, cov);\n"
+    "  if (a < 0.004) discard;\n"
+    "  vec3 c = texture2D(hdTex, t / o.zw).rgb;\n"
+    "  a *= 1.0 - occ;\n"   /* soft cut-out where something covers the picture */
+    "  gl_FragColor = vec4(c * a, a);\n"
+    "}\n";
+
+static char *put_hex8(char *p, u32 v)
+{
+    for (int i = 7; i >= 0; i--)
+        *p++ = "0123456789abcdef"[(v >> (i * 4)) & 15];
+    *p = 0;
+    return p;
+}
+
+/* Decode a PNG with GDI+ into BGRA (straight alpha). */
+static u32 *decode_png(const char *path, int *w, int *h)
+{
+    u16 wpath[300];
+    int i = 0;
+    for (; path[i] && i < 299; i++)
+        wpath[i] = (u8)path[i];
+    wpath[i] = 0;
+    void *bmp = 0;
+    if (pGdipCreateBitmapFromFile(wpath, &bmp) != 0 || !bmp)
+        return 0;
+    u32 bw = 0, bh = 0;
+    pGdipGetImageWidth(bmp, &bw);
+    pGdipGetImageHeight(bmp, &bh);
+    u32 *out = 0;
+    GDIPRECT r = { 0, 0, (int)bw, (int)bh };
+    GDIPDATA d;
+    if (bw && bh && bw <= 4096 && bh <= 4096 &&
+        pGdipBitmapLockBits(bmp, &r, 1, 0x26200A /* 32bppARGB */, &d) == 0) {
+        out = (u32 *)pVirtualAlloc(0, bw * bh * 4, 0x3000, 4);
+        if (out)
+            for (u32 y = 0; y < bh; y++) {
+                const u32 *row = (const u32 *)((const u8 *)d.scan0 + y * d.stride);
+                for (u32 x = 0; x < bw; x++)
+                    out[y * bw + x] = row[x];
+            }
+        pGdipBitmapUnlockBits(bmp, &d);
+    }
+    pGdipDisposeImage(bmp);
+    *w = (int)bw;
+    *h = (int)bh;
+    return out;
+}
+
+static u32 __stdcall spr_loader(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pWaitForSingleObject(g_sp_event, 200);
+        while (g_spq_tail != g_spq_head) {
+            int c = (int)g_spq[g_spq_tail % SPQ_N];
+            g_spq_tail++;
+            SPCACHE *e = &g_spc[c];
+            char path[300], name[12];
+            put_hex8(name, e->handle);
+            game_path(path, sizeof path, "remaster\\sprites\\hd\\", name, ".png");
+            u32 *hd = decode_png(path, &e->hw, &e->hh);
+            u32 *sd = 0;
+            int w = 0, h = 0;
+            if (hd) {
+                game_path(path, sizeof path, "remaster\\sprites\\sd\\", name, ".png");
+                sd = decode_png(path, &w, &h);
+            }
+            if (!hd || !sd || w != e->w || h != e->h) {
+                if (hd) pVirtualFree(hd, 0, 0x8000);
+                if (sd) pVirtualFree(sd, 0, 0x8000);
+                e->state = SPC_MISSING;
+                continue;
+            }
+            for (int k = 0; k < w * h; k++)   /* transparent -> 0, opaque -> as the frame stores it */
+                sd[k] = (sd[k] >> 24) < 128 ? 0 : (sd[k] | 0xFF000000u);
+            e->sd = sd;
+            e->hd = hd;
+            __sync_synchronize();
+            e->state = SPC_DECODED;
+            g_spd[g_spd_head % SPQ_N] = (u32)c;
+            g_spd_head++;
+        }
+    }
+    return 0;
+}
+
+static void spr_init(void)
+{
+    if (!g_hd_ready) { g_sp_err = "no HD art support"; return; }
+    pglDeleteTextures = (glDeleteTextures_t)ext_proc("opengl32.dll", "glDeleteTextures");
+    pVirtualFree = (VirtualFree_t)ext_proc("kernel32.dll", "VirtualFree");
+    if (!pglDeleteTextures || !pVirtualFree) { g_sp_err = "missing functions"; return; }
+    g_prog_spr = link(vsspr_src, fsspr_src);
+    if (!g_prog_spr) { g_sp_err = "shader"; return; }
+    pglUseProgram(g_prog_spr);
+    pglUniform1i(pglGetUniformLocation(g_prog_spr, "sdTex"), 10);
+    pglUniform1i(pglGetUniformLocation(g_prog_spr, "hdTex"), 11);
+    pglUniform1i(pglGetUniformLocation(g_prog_spr, "tex"), 0);
+    pglUniform2f(pglGetUniformLocation(g_prog_spr, "srcSize"), (float)SRC_W, (float)SRC_H);
+    us_mask = pglGetUniformLocation(g_prog_spr, "mask");
+    us_flip = pglGetUniformLocation(g_prog_spr, "flip");
+    pglUseProgram(g_prog);
+    g_spc = (SPCACHE *)pVirtualAlloc(0, sizeof(SPCACHE) * SPC_N, 0x3000, 4);
+    g_spl[0] = (SPLIVE *)pVirtualAlloc(0, sizeof(SPLIVE) * SPL_MAX * 2, 0x3000, 4);
+    g_spl[1] = g_spl[0] ? g_spl[0] + SPL_MAX : 0;
+    g_spq = (volatile u32 *)pVirtualAlloc(0, SPQ_N * 8, 0x3000, 4);
+    g_spd = g_spq ? g_spq + SPQ_N : 0;
+    for (int i = 0; i < 3; i++)
+        g_spslot[i] = (SPSLOT *)pVirtualAlloc(0, sizeof(SPSLOT), 0x3000, 4);
+    g_sp_event = pCreateEventA(0, 0, 0, 0);
+    u32 tid;
+    if (!g_spc || !g_spl[0] || !g_spq || !g_spslot[0] || !g_spslot[1] || !g_spslot[2] || !g_sp_event ||
+        !pCreateThread(0, 0, spr_loader, 0, 0, &tid)) {
+        g_sp_err = "out of memory";
+        return;
+    }
+    g_sp_err = "ok";
+    __sync_synchronize();
+    g_spr_ok = 1;
+}
+
+static int spr_lookup(u32 handle, int w, int h)
+{
+    u32 i = (handle * 2654435761u) >> (32 - SPC_BITS);
+    for (int probes = 0; probes < 64; probes++, i = (i + 1) & (SPC_N - 1)) {
+        SPCACHE *e = &g_spc[i];
+        if (e->handle == handle)
+            return (int)i;
+        if (!e->handle) {
+            if (g_spq_head - g_spq_tail >= SPQ_N)
+                return -1;
+            e->handle = handle;
+            e->w = w;
+            e->h = h;
+            e->state = SPC_QUEUED;
+            g_spq[g_spq_head % SPQ_N] = i;
+            g_spq_head++;
+            pSetEvent(g_sp_event);
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void spr_upload(void)
+{
+    while (g_spd_tail != g_spd_head) {
+        SPCACHE *e = &g_spc[g_spd[g_spd_tail % SPQ_N]];
+        g_spd_tail++;
+        if (e->state != SPC_DECODED)
+            continue;
+        pglActiveTexture(GL_TEXTURE0 + 10);
+        pglGenTextures(1, &e->t_sd);
+        pglBindTexture(GL_TEXTURE_2D, e->t_sd);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        pglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, e->w, e->h, 0, GL_BGRA, GL_UNSIGNED_BYTE, e->sd);
+        pglActiveTexture(GL_TEXTURE0 + 11);
+        pglGenTextures(1, &e->t_hd);
+        pglBindTexture(GL_TEXTURE_2D, e->t_hd);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        pglTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, 1);
+        pglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, e->hw, e->hh, 0, GL_BGRA, GL_UNSIGNED_BYTE, e->hd);
+        pglActiveTexture(GL_TEXTURE0);
+        pglBindTexture(GL_TEXTURE_2D, g_tex);
+        pVirtualFree(e->hd, 0, 0x8000);
+        e->hd = 0;
+        g_sp_bytes += (u32)(e->hw * e->hh) * 5 + (u32)(e->w * e->h) * 4;
+        e->last = g_sp_frame;
+        e->state = SPC_READY;
+        g_sp_ready++;
+    }
+}
+
+/* Over budget: forget HD pictures not drawn for a while (reloaded when needed). */
+static void spr_evict(void)
+{
+    if (g_sp_bytes <= SP_BUDGET)
+        return;
+    for (int i = 0; i < SPC_N && g_sp_bytes > SP_BUDGET * 3 / 4; i++) {
+        SPCACHE *e = &g_spc[i];
+        if (e->state != SPC_READY || g_sp_frame - e->last < 100)
+            continue;
+        pglDeleteTextures(1, &e->t_sd);
+        pglDeleteTextures(1, &e->t_hd);
+        pVirtualFree(e->sd, 0, 0x8000);
+        e->sd = 0;
+        g_sp_bytes -= (u32)(e->hw * e->hh) * 5 + (u32)(e->w * e->h) * 4;
+        g_sp_ready--;
+        if (g_spq_head - g_spq_tail < SPQ_N) {         /* back in line for next time */
+            e->state = SPC_QUEUED;
+            g_spq[g_spq_head % SPQ_N] = (u32)i;
+            g_spq_head++;
+        } else {
+            e->state = SPC_MISSING;
+        }
+    }
+}
+
+static int spr_valid(const SPLIVE *l, const u32 *frame)
+{
+    const SPCACHE *e = &g_spc[l->c];
+    int seen = 0, match = 0;
+    for (int j = 0; j < l->h; j += 2) {           /* every other pixel is plenty */
+        int fy = l->y + j;
+        if (fy < 0 || fy >= SRC_H)
+            continue;
+        for (int i = 0; i < l->w; i += 2) {
+            int fx = l->x + i;
+            u32 c = e->sd[j * l->w + i];
+            if (!c || fx < 0 || fx >= SRC_W)
+                continue;
+            seen++;
+            match += ((frame[fy * SRC_W + fx] ^ c) & 0xFFFFFF) == 0;
+        }
+    }
+    return seen > 0 && match * 2 >= seen;
+}
+
+/* A frame arrived: update the list of HD pictures on screen. */
+static void spr_take(SPSLOT *s, const u32 *frame)
+{
+    g_sp_frame++;
+    spr_upload();
+    int nx = g_spl_cur ^ 1, n = 0;
+    SPLIVE *out = g_spl[nx];
+    for (u32 i = 0; i < s->n && n < SPL_MAX; i++) {        /* drawn this frame */
+        const SPDRAW *d = &s->d[i];
+        int c = spr_lookup(d->handle, d->w, d->h);
+        if (c < 0 || g_spc[c].state != SPC_READY || g_spc[c].w != d->w || g_spc[c].h != d->h)
+            continue;
+        SPLIVE l = { d->x, d->y, d->w, d->h, c };
+        if (spr_valid(&l, frame))
+            out[n++] = l;
+    }
+    int fresh = n;
+    for (int j = 0; j < g_nspl && n < SPL_MAX; j++) {      /* still on screen */
+        const SPLIVE *o = &g_spl[g_spl_cur][j];
+        int dup = 0;
+        for (int i = 0; i < fresh && !dup; i++)
+            dup = out[i].c == o->c && out[i].x == o->x && out[i].y == o->y;
+        if (!dup && g_spc[o->c].state == SPC_READY && spr_valid(o, frame))
+            out[n++] = *o;
+    }
+    g_spl_cur = nx;
+    g_nspl = n;
+    g_sp_drawn = (int)s->n;
+    for (int i = 0; i < n; i++)
+        g_spc[out[i].c].last = g_sp_frame;
+    spr_evict();
+}
+
+static int spr_active(void)
+{
+    return g_spr_ok && g_hd_on && g_nspl && g_mode != 2;
+}
+
+static void spr_quads(int mask)
+{
+    pglUseProgram(g_prog_spr);
+    pglUniform1i(us_mask, mask);
+    pglUniform1f(us_flip, mask ? 1.0f : -1.0f);
+    for (int i = 0; i < g_nspl; i++) {
+        const SPLIVE *l = &g_spl[g_spl_cur][i];
+        const SPCACHE *e = &g_spc[l->c];
+        if (e->state != SPC_READY)
+            continue;
+        pglActiveTexture(GL_TEXTURE0 + 10);
+        pglBindTexture(GL_TEXTURE_2D, e->t_sd);
+        pglActiveTexture(GL_TEXTURE0 + 11);
+        pglBindTexture(GL_TEXTURE_2D, e->t_hd);
+        float x0 = (float)l->x - 1.5f, y0 = (float)l->y - 1.5f;
+        float x1 = (float)(l->x + l->w) + 1.5f, y1 = (float)(l->y + l->h) + 1.5f;
+        float w = (float)l->w + 1.5f, h = (float)l->h + 1.5f;
+        pglBegin(GL_QUADS);
+        pglMultiTexCoord4f(GL_TEXTURE0 + 1, (float)l->x, (float)l->y, (float)l->w, (float)l->h);
+        pglTexCoord2f(-1.5f, -1.5f); pglVertex2f(x0, y0);
+        pglTexCoord2f(w, -1.5f);     pglVertex2f(x1, y0);
+        pglTexCoord2f(w, h);         pglVertex2f(x1, y1);
+        pglTexCoord2f(-1.5f, h);     pglVertex2f(x0, y1);
+        pglEnd();
+    }
+    pglActiveTexture(GL_TEXTURE0);
+    pglBindTexture(GL_TEXTURE_2D, g_tex);
+    pglUseProgram(g_prog);
+}
+
+static void spr_draw(void)
+{
+    pglEnable(GL_BLEND);
+    pglBlendFunc(1 /* GL_ONE */, 0x0303 /* GL_ONE_MINUS_SRC_ALPHA */);
+    spr_quads(0);
+    pglDisable(GL_BLEND);
+}
+
+/* Diagnostics: HKCU\...\Discworld Noir\HDArtStatus (REG_SZ). */
+static void spr_status(void)
+{
+    char s[160], *p = s;
+    p = put_s(p, "on="); p = put_i(p, g_hd_on);
+    p = put_s(p, " state="); p = put_s(p, g_sp_err);
+    p = put_s(p, " shown="); p = put_i(p, g_nspl);
+    p = put_s(p, " drawn="); p = put_i(p, g_sp_drawn);
+    p = put_s(p, " loaded="); p = put_i(p, g_sp_ready);
+    p = put_s(p, " mb="); p = put_i(p, (int)(g_sp_bytes >> 20));
+    *p++ = 0;
+    if (g_hkey)
+        pRegSetValueExA(g_hkey, "HDArtStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
 }
 
 static int gl_init(void)
@@ -1421,7 +1852,9 @@ static void draw(void)
     pglTexCoord2f(1.0f, 0.0f); pglVertex2f(1.0f, 1.0f);
     pglTexCoord2f(0.0f, 0.0f); pglVertex2f(-1.0f, 1.0f);
     pglEnd();
-    if (usetxt)
+    if (usetxt && spr_active())
+        spr_draw();
+    if (usetxt && txt_active())
         txt_draw();
     pSwapBuffers(g_dc);
 }
@@ -1438,6 +1871,8 @@ static u32 __stdcall render_thread(void *arg)
     r3d_status();
     txt_init();
     txt_status();
+    spr_init();
+    spr_status();
     g_state = 2;
     int last_mode = -1, last_hd = -1, last_r3d = -1, last_txt = -1, st_txt = -1, st_polys = -1, st_ff = -1, st_frames = 0;
     for (;;) {
@@ -1472,6 +1907,11 @@ static u32 __stdcall render_thread(void *arg)
                     st_txt = tf;
                     txt_status();
                 }
+            }
+            if (g_spr_ok) {
+                spr_take(g_spslot[g_cons], g_buf[g_cons]);
+                if ((g_sp_frame & 127) == 0)
+                    spr_status();
             }
             fresh = 1;
         }
@@ -1595,6 +2035,8 @@ int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 fl
     if (g_state == 0)
         start();
     if (g_state == 2 && src && convert(src, dst)) {
+        if (g_spr_ok && spr_cur != g_spslot[g_prod])
+            g_spslot[g_prod]->n = 0;        /* captured while HD art was off */
         if (g_txt_ok && txt_cur != g_txslot[g_prod])
             g_txslot[g_prod]->n = 0;        /* captured while HD text was off */
         if (g_r3d_ok && r3d_cur != g_r3slot[g_prod])
@@ -1613,6 +2055,13 @@ int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 fl
             txt_cur = t;
         } else {
             txt_cur = 0;
+        }
+        if (g_spr_ok && g_hd_on) {          /* pictures drawn from now on go with the next frame */
+            SPSLOT *t = g_spslot[g_prod];
+            t->n = t->dropped = 0;
+            spr_cur = t;
+        } else {
+            spr_cur = 0;
         }
         pSetEvent(g_event);
         return 0;

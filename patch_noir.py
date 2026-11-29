@@ -164,6 +164,10 @@ SPRITER_FILLER_CALLS = ((0x40B5BC, 0x40C218), (0x40B5D2, 0x40BA00),
 # indexed by draw type; types 0x05 and 0x45 are text (unclipped / clipped).
 DRAW_TYPE_TABLE = 0x47F5E4
 TEXT_WRITERS = ((0x05, 0x4163BA), (0x45, 0x41640D))
+# Plain pictures: transparent sprites (0x01, 0x02) and opaque images (0x08),
+# each also with clipping (+0x40).
+PICTURE_WRITERS = ((0x01, 0x4268C2), (0x02, 0x415FA4), (0x08, 0x423E18),
+                   (0x41, 0x426919), (0x42, 0x416008), (0x48, 0x423E60))
 
 
 def load_ext():
@@ -201,11 +205,16 @@ def patch_extensions(data, va_to_off, cave_va, ext):
         if struct.unpack_from("<I", data, off)[0] != writer:
             sys.exit(f"Text writer entry for draw type {dtype:#x} differs; not patching.")
         text_entries.append((off, ext.HOOKTXT_A if dtype == 0x05 else ext.HOOKTXT_B))
+    for dtype, writer in PICTURE_WRITERS:
+        off = va_to_off(DRAW_TYPE_TABLE + dtype * 4)
+        if struct.unpack_from("<I", data, off)[0] != writer:
+            sys.exit(f"Picture writer entry for draw type {dtype:#x} differs; not patching.")
+        text_entries.append((off, ext.HOOKSPR[dtype]))
     boff = va_to_off(ext.BASE)
     data[boff:boff + len(ext.BLOB)] = ext.BLOB
     for off, site, hook in filler_calls:      # Fix 6: capture 3D character polygons
         data[off:off + 5] = b"\xe8" + struct.pack("<i", hook - (site + 5))
-    for off, hook in text_entries:            # Fix 7: capture letters for HD text
+    for off, hook in text_entries:            # Fixes 7-8: capture letters and pictures
         struct.pack_into("<I", data, off, hook)
     data[thunk:thunk + 6] = b"\xe9" + struct.pack("<i", ext.HOOK - (PEEKMESSAGE_THUNK + 5)) + b"\x90"
     data[present:present + 7] = (b"\xe8" + struct.pack("<i", ext.PRESENT - (PRESENT_CALL + 5))

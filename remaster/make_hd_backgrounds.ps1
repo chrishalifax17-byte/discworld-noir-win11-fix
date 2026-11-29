@@ -12,15 +12,23 @@
     4. bmv_extract    - decodes every .bmv cutscene to frames + fingerprints
     5. Real-ESRGAN    - upscales the frames 2x (realesr-animevideov3, fast)
     6. make_movie_index.py - writes <GameDir>\remaster\ (movies.bin, movies\sd\, movies\hd\)
+  Menus and other 2D art (-Art):
+    7. noir_extract --sprites - pulls every 2D picture out of the game files
+    8. Real-ESRGAN    - upscales the chosen ones 4x, one at a time (realesrgan-x4plus)
+    9. copies them to <GameDir>\remaster\sprites\ (sd\, hd\), named by image handle
 
   The patched game picks these up automatically; F12 toggles them in game.
   Backgrounds: ~40 min, ~1.1 GB.  Cutscenes: ~45 min, ~7 GB.
+  Menu art: ~1 hour, ~250 MB.  All 2D art (-ArtSources *): several hours.
 
 .PARAMETER GameDir      Folder containing tin3_dxd.exe (e.g. C:\DiscNoir)
 .PARAMETER RealEsrgan   Path to realesrgan-ncnn-vulkan.exe (Real-ESRGAN v0.2.5.0 release)
 .PARAMETER Extractor    Path to noir_extract.exe  (gcc -O2 -static -o noir_extract.exe noir_extract.c -lz)
 .PARAMETER BmvDecoder   Path to bmv_extract.exe   (gcc -O2 -static -o bmv_extract.exe bmv_extract.c -lz)
 .PARAMETER Movies       Also build HD cutscenes
+.PARAMETER Art          Also build HD menu art (title screen layers, notebook entries)
+.PARAMETER ArtSources   Game files whose pictures -Art upscales (default: the menus);
+                        "*" for every 2D picture in the game
 .PARAMETER WorkDir      Scratch folder for the extracted and upscaled images
 #>
 param(
@@ -29,6 +37,8 @@ param(
   [Parameter(Mandatory = $true)][string]$Extractor,
   [string]$BmvDecoder = "",
   [switch]$Movies,
+  [switch]$Art,
+  [string[]]$ArtSources = @("dw3.scn", "title.scn", "english.scn"),
   [string]$WorkDir = (Join-Path $env:TEMP "noir-hd-work")
 )
 $ErrorActionPreference = "Stop"
@@ -60,4 +70,27 @@ if ($Movies) {
   & py -3 (Join-Path $PSScriptRoot "make_movie_index.py") $msd $mhd $GameDir
   if ($LASTEXITCODE -ne 0) { throw "make_movie_index.py failed" }
 }
-Write-Host "Done. Start the game; press F12 to toggle HD backgrounds/cutscenes."
+if ($Art) {
+  $asd = Join-Path $WorkDir "art_all"
+  $ahd = Join-Path $WorkDir "art_hd"
+  New-Item -ItemType Directory -Force $asd, $ahd | Out-Null
+  Step "Extracting 2D pictures..."
+  & $Extractor --sprites $GameDir $asd
+  if ($LASTEXITCODE -ne 0) { throw "noir_extract --sprites failed" }
+  $list = Get-Content (Join-Path $asd "sprites.json") -Raw | ConvertFrom-Json
+  if ($ArtSources -notcontains "*") { $list = $list | Where-Object { $ArtSources -contains $_.source } }
+  $outSd = Join-Path $GameDir "remaster\sprites\sd"
+  $outHd = Join-Path $GameDir "remaster\sprites\hd"
+  New-Item -ItemType Directory -Force $outSd, $outHd | Out-Null
+  Step "Upscaling $(@($list).Count) pictures with Real-ESRGAN, one at a time..."
+  foreach ($e in $list) {
+    $src = Join-Path $asd $e.file
+    $dst = Join-Path $ahd $e.file
+    # One picture per run: batches of transparent images can exhaust video memory.
+    $log = & $RealEsrgan -i $src -o $dst -n realesrgan-x4plus -s 4 2>&1 | Out-String
+    if ($log -match "failed") { Write-Warning "Real-ESRGAN failed on $($e.file); skipped"; continue }
+    Copy-Item $src $outSd -Force
+    Copy-Item $dst $outHd -Force
+  }
+}
+Write-Host "Done. Start the game; press F12 to toggle the AI-upscaled art."

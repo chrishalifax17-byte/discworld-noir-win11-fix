@@ -64,4 +64,17 @@ typedef struct {
 } TXSLOT;
 extern TXSLOT *volatile txt_cur;
 
+/* HD 2D art: pictures drawn in one frame (noirsprite.c). */
+#define SP_MAXD 1024
+typedef struct {
+    s16 x, y;                       /* picture origin in the 640x432 frame */
+    u16 w, h;
+    u32 handle;                     /* image handle: remaster\sprites\hd\<handle>.png */
+} SPDRAW;
+typedef struct {
+    u32 n, dropped;
+    SPDRAW d[SP_MAXD];
+} SPSLOT;
+extern SPSLOT *volatile spr_cur;
+
 #endif

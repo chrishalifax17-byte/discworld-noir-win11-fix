@@ -195,6 +195,35 @@ frames after the last match, then a hash table keyed on 16 of the sample points,
 HD JPEG go through the same texture path and per-pixel mask as the backgrounds, so the
 subtitles the game draws over the movie stay intact.
 
+### HD menu art and other 2D pictures
+
+`noir_extract --sprites` scans every file listed in `index` for `IMAGE` records of any size
+whose bitmap lies in the same file, decodes them (plain 16-bit, or Tinsel 3 RLE rows: u16
+counts, bit 15 = run of one colour, else literal pixels; ScummVM `t3WrtNonZero`), keeps only
+those that decode exactly, and writes RGBA PNGs named by image handle (`0xF81F` →
+transparent). Transparent pixels get the average colour of their opaque neighbours,
+spread outwards eight pixels; with black there, the upscaler blended a dark rim into every
+edge. The menu art lives in `dw3.scn` (the global file: the F1 game-menu panel,
+icons, cursor parts), `title.scn` (title-screen animation layers, menu buttons) and
+`english.scn` (notebook entries). Pictures only a few pixels wide are too small for
+Real-ESRGAN and keep their original look. `make_hd_backgrounds.ps1 -Art` upscales the
+chosen ones with Real-ESRGAN one at a time, because batches of transparent images
+exhausted video memory, and copies them to `remaster\sprites\{sd,hd}\<handle>.png`.
+
+At run time, the draw-type table entries for plain pictures (`0x01/0x02/0x08` and their
+clipped `+0x40` versions) go through stubs in
+[controller/noirsprite.c](controller/noirsprite.c) that record the image handle (`+0x14`)
+and the picture's origin and size; full-screen backgrounds are skipped. The render thread
+looks each new handle up in a hash table. A loader thread decodes the SD and HD PNGs with
+GDI+ (or marks the handle missing), so the game never waits; the render thread uploads them,
+keeps up to 640 MB of HD textures and evicts pictures not drawn for 100 frames. As with
+letters, pictures still on screen (at least half of their opaque pixels match the frame) are
+kept between frames. Each is drawn from the HD texture (mipmapped) where the frame still
+shows the original's pixel. The outline is a B-spline of the original's coverage cut at one
+half, and anything covering the picture is cut out softly (bilinear blend of the
+per-texel test). The overlay mask from the HD text pass also hides the low-res pictures. F12
+toggles this with the other AI art; `HDArtStatus` has the counters.
+
 ### Character sharpening
 
 With the Sharp filter and an HD background or movie frame loaded, pixels that don't match

@@ -133,13 +133,203 @@ static int write_png(const char *path, int w, int h, const uint8_t *rgb565)
     return 1;
 }
 
-int main(int argc, char **argv)
+/* RGBA PNG; 0xF81F (magenta) is transparent.  Transparent pixels get the
+ * average colour of their opaque neighbours, spread outwards a few pixels, so
+ * an upscaler that blends across the edge sees the picture's own colours there
+ * rather than black (which would leave a dark rim). */
+static int write_png_rgba(const char *path, int w, int h, const uint16_t *px)
 {
-    if (argc != 3) {
-        fprintf(stderr, "usage: noir_extract <game dir> <out dir>\n");
+    size_t n = (size_t)w * h;
+    uint8_t *rgb = calloc(n, 3), *known = calloc(n, 1), *next = malloc(n);
+    for (size_t i = 0; i < n; i++) {
+        unsigned c = px[i];
+        if (c == 0xF81F) continue;
+        unsigned r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+        rgb[3 * i] = (r << 3) | (r >> 2);
+        rgb[3 * i + 1] = (g << 2) | (g >> 4);
+        rgb[3 * i + 2] = (b << 3) | (b >> 2);
+        known[i] = 1;
+    }
+    for (int pass = 0; pass < 8; pass++) {
+        memcpy(next, known, n);
+        int changed = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                size_t i = (size_t)y * w + x;
+                if (known[i]) continue;
+                unsigned s[3] = { 0, 0, 0 }, cnt = 0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                        size_t j = (size_t)yy * w + xx;
+                        if (!known[j]) continue;
+                        for (int k = 0; k < 3; k++) s[k] += rgb[3 * j + k];
+                        cnt++;
+                    }
+                if (!cnt) continue;
+                for (int k = 0; k < 3; k++) rgb[3 * i + k] = (uint8_t)(s[k] / cnt);
+                next[i] = 1;
+                changed = 1;
+            }
+        memcpy(known, next, n);
+        if (!changed) break;
+    }
+    size_t raw_len = (size_t)h * (1 + (size_t)w * 4);
+    uint8_t *raw = malloc(raw_len), *p = raw;
+    for (int y = 0; y < h; y++) {
+        *p++ = 0;
+        for (int x = 0; x < w; x++) {
+            size_t i = (size_t)y * w + x;
+            *p++ = rgb[3 * i];
+            *p++ = rgb[3 * i + 1];
+            *p++ = rgb[3 * i + 2];
+            *p++ = px[i] == 0xF81F ? 0 : 255;
+        }
+    }
+    free(rgb);
+    free(known);
+    free(next);
+    uLongf zlen = compressBound(raw_len);
+    uint8_t *z = malloc(zlen);
+    compress2(z, &zlen, raw, raw_len, 6);
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(raw); free(z); return 0; }
+    fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+    uint8_t ihdr[13];
+    be32(ihdr, w); be32(ihdr + 4, h);
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    put_chunk(f, "IHDR", ihdr, 13);
+    put_chunk(f, "IDAT", z, (uint32_t)zlen);
+    put_chunk(f, "IEND", NULL, 0);
+    fclose(f);
+    free(raw);
+    free(z);
+    return 1;
+}
+
+/* Decode a Tinsel 3 image (ScummVM t3WrtNonZero): RLE rows are a sequence of
+ * u16 counts; bit 15 set = run of one colour, else that many literal pixels.
+ * Returns 0 if the data doesn't decode exactly (not a real image). */
+static int decode_image(const uint8_t *data, long dlen, uint32_t pix, int w, int h, int rle, uint16_t *out)
+{
+    const uint8_t *p = data + pix, *end = data + dlen;
+    if (!rle) {
+        if ((long)pix + (long)w * h * 2 > dlen) return 0;
+        memcpy(out, p, (size_t)w * h * 2);
         return 1;
     }
-    const char *dir = argv[1], *out = argv[2];
+    for (int y = 0; y < h; y++) {
+        int x = 0;
+        while (x < w) {
+            if (p + 2 > end) return 0;
+            unsigned n = p[0] | (p[1] << 8);
+            p += 2;
+            if (n & 0x8000) {
+                n &= 0x7FFF;
+                if (!n || x + (int)n > w || p + 2 > end) return 0;
+                unsigned c = p[0] | (p[1] << 8);
+                p += 2;
+                for (unsigned i = 0; i < n; i++) out[y * w + x++] = (uint16_t)c;
+            } else {
+                if (!n || x + (int)n > w || p + 2 * n > end) return 0;
+                for (unsigned i = 0; i < n; i++, p += 2) out[y * w + x++] = (uint16_t)(p[0] | (p[1] << 8));
+            }
+        }
+    }
+    return 1;
+}
+
+static uint8_t *load_entry(const char *dir, const uint8_t *index, int idx, long *dlen, char *name)
+{
+    memset(name, 0, 13);
+    memcpy(name, index + idx * 24, 12);
+    uint32_t size, flags2;
+    memcpy(&size, index + idx * 24 + 12, 4);
+    memcpy(&flags2, index + idx * 24 + 20, 4);
+    long flen;
+    uint8_t *file = find_and_read(dir, name, &flen);
+    if (!file) return NULL;
+    if (!(flags2 & F_COMPRESSED)) { *dlen = flen; return file; }
+    uint8_t *data = calloc(size + 16, 1);
+    *dlen = lzss(file, flen, data, size);
+    free(file);
+    return data;
+}
+
+/* --sprites: every other image (menus, icons, objects, cursor, 2D animation)
+ * as RGBA PNG named by its handle, plus sprites.json. */
+static int extract_sprites(const char *dir, const char *out, const uint8_t *index, int nfiles)
+{
+    char jpath[1024];
+    snprintf(jpath, sizeof jpath, "%s/sprites.json", out);
+    FILE *json = fopen(jpath, "w");
+    if (!json) { fprintf(stderr, "cannot write %s\n", jpath); return 1; }
+    fprintf(json, "[\n");
+    int total = 0;
+    uint16_t *px = malloc(640 * 480 * 2);
+    for (int idx = 0; idx < nfiles; idx++) {
+        char name[13];
+        long dlen;
+        uint8_t *data = load_entry(dir, index, idx, &dlen, name);
+        if (!data) continue;
+        int n = 0, cap = 4096, nseen = 0;
+        uint32_t *seen = malloc(cap * 4);
+        for (long off = 0; off + 16 <= dlen; off += 2) {
+            int16_t w, rle; uint16_t h; uint32_t bits;
+            memcpy(&w, data + off, 2); memcpy(&h, data + off + 2, 2);
+            memcpy(&bits, data + off + 8, 4); memcpy(&rle, data + off + 12, 2);
+            if ((rle != 0 && rle != 1) || w < 2 || w > 640 || h < 2 || h > 480)
+                continue;
+            if (!rle && w == 640 && (h == 432 || h == 480))
+                continue;                       /* backgrounds: done by the default mode */
+            if ((int)(bits >> 25) != idx)
+                continue;
+            uint32_t pix = bits & 0x01FFFFFF;
+            if ((long)pix >= dlen)
+                continue;
+            int dup = 0;
+            for (int s = 0; s < nseen && !dup; s++) dup = seen[s] == bits;
+            if (dup) continue;
+            if (!decode_image(data, dlen, pix, w, h, rle, px))
+                continue;
+            if (nseen == cap) { cap *= 2; seen = realloc(seen, cap * 4); }
+            seen[nseen++] = bits;
+            char fname[64], path[1100];
+            snprintf(fname, sizeof fname, "%08x.png", bits);
+            snprintf(path, sizeof path, "%s/%s", out, fname);
+            write_png_rgba(path, w, h, px);
+            fprintf(json, "%s {\"file\": \"%s\", \"source\": \"%s\", \"handle\": \"0x%08x\", "
+                          "\"width\": %d, \"height\": %d, \"rle\": %d}",
+                    total ? ",\n" : "", fname, name, bits, w, h, rle);
+            n++;
+            total++;
+        }
+        if (n) printf("  %s: %d image(s)\n", name, n);
+        free(seen);
+        free(data);
+    }
+    free(px);
+    fprintf(json, "\n]\n");
+    fclose(json);
+    printf("%d images written to %s\n", total, out);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int sprites = argc == 4 && !strcmp(argv[1], "--sprites");
+    if (argc != 3 && !sprites) {
+        fprintf(stderr, "usage: noir_extract [--sprites] <game dir> <out dir>\n");
+        return 1;
+    }
+    const char *dir = argv[argc - 2], *out = argv[argc - 1];
+    if (sprites) {
+        long ilen;
+        uint8_t *index = find_and_read(dir, "index", &ilen);
+        if (!index) { fprintf(stderr, "index not found in %s\n", dir); return 1; }
+        return extract_sprites(dir, out, index, (int)(ilen / 24));
+    }
     long ilen;
     uint8_t *index = find_and_read(dir, "index", &ilen);
     if (!index) { fprintf(stderr, "index not found in %s\n", dir); return 1; }

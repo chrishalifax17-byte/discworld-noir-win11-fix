@@ -4,6 +4,7 @@
 #   noirgfx.c  - GPU presentation with upscaling filters (frame Blt hook)
 #   noir3d.c   - capture of the 3D character polygons (span filler hooks)
 #   noirtext.c - capture of the letters the game draws (text writer hooks)
+#   noirsprite.c - capture of the 2D pictures the game draws (picture writer hooks)
 # into one raw blob linked at 0x5D6200 (code + read-only data) with its
 # variables in the zero-filled .bss at 0x5E4000, and writes ../noirext_blob.py.
 # Needs GCC + binutils that can target 32-bit PE (e.g. MSYS2 UCRT64 gcc -m32)
@@ -19,8 +20,9 @@ gcc $CFLAGS -c noirpad.c -o noirpad.o
 gcc $CFLAGS -c noirgfx.c -o noirgfx.o
 gcc $CFLAGS -c noir3d.c -o noir3d.o
 gcc $CFLAGS -c noirtext.c -o noirtext.o
+gcc $CFLAGS -c noirsprite.c -o noirsprite.o
 ld -m i386pe -nostdlib -e _pad_hook --section-alignment=0x10 --file-alignment=0x10 \
-   -Ttext=$BASE --section-start=.bss=$BSS -o noirext.exe noirpad.o noirgfx.o noir3d.o noirtext.o
+   -Ttext=$BASE --section-start=.bss=$BSS -o noirext.exe noirpad.o noirgfx.o noir3d.o noirtext.o noirsprite.o
 # Everything except .bss must sit between BASE and BSS.
 objdump -h noirext.exe
 objcopy -O binary -R .bss -R .reloc -R .idata noirext.exe noirext.bin
@@ -31,12 +33,18 @@ HOOK3D_A=$(sym _r3d_hook_a)
 HOOK3D_B=$(sym _r3d_hook_b)
 HOOKTXT_A=$(sym _txt_hook_a)
 HOOKTXT_B=$(sym _txt_hook_b)
+HOOKSPR_01=$(sym _spr_hook_01)
+HOOKSPR_02=$(sym _spr_hook_02)
+HOOKSPR_08=$(sym _spr_hook_08)
+HOOKSPR_41=$(sym _spr_hook_41)
+HOOKSPR_42=$(sym _spr_hook_42)
+HOOKSPR_48=$(sym _spr_hook_48)
 BSS_END=0x$(nm noirext.exe | awk '$2 ~ /[Bb]/ { print $1 }' | sort | tail -1)
 PY=python3
 command -v py >/dev/null 2>&1 && PY="py -3"
-$PY - "$BASE" "$BSS" "$HOOK" "$PRESENT" "$HOOK3D_A" "$HOOK3D_B" "$HOOKTXT_A" "$HOOKTXT_B" "$BSS_END" <<'EOF'
+$PY - "$BASE" "$BSS" "$HOOK" "$PRESENT" "$HOOK3D_A" "$HOOK3D_B" "$HOOKTXT_A" "$HOOKTXT_B" "$HOOKSPR_01" "$HOOKSPR_02" "$HOOKSPR_08" "$HOOKSPR_41" "$HOOKSPR_42" "$HOOKSPR_48" "$BSS_END" <<'EOF'
 import sys
-base, bss, hook, present, hook3d_a, hook3d_b, hooktxt_a, hooktxt_b, bss_end = (int(a, 16) for a in sys.argv[1:])
+base, bss, hook, present, hook3d_a, hook3d_b, hooktxt_a, hooktxt_b, hs01, hs02, hs08, hs41, hs42, hs48, bss_end = (int(a, 16) for a in sys.argv[1:])
 assert bss_end < bss + 0x2000 - 0x100, f".bss reaches {bss_end:#x}"
 blob = open("noirext.bin", "rb").read()
 assert base + len(blob) <= bss, f"code ({len(blob)} bytes) runs into .bss"
@@ -45,10 +53,11 @@ with open("../noirext_blob.py", "w") as f:
     f.write(f"BASE = {base:#x}\nBSS = {bss:#x}\nHOOK = {hook:#x}\nPRESENT = {present:#x}\n")
     f.write(f"HOOK3D_A = {hook3d_a:#x}\nHOOK3D_B = {hook3d_b:#x}\n")
     f.write(f"HOOKTXT_A = {hooktxt_a:#x}\nHOOKTXT_B = {hooktxt_b:#x}\n")
+    f.write("HOOKSPR = {" + ", ".join(f"0x{t}: {v:#x}" for t, v in (("01", hs01), ("02", hs02), ("08", hs08), ("41", hs41), ("42", hs42), ("48", hs48))) + "}\n")
     f.write("BLOB = bytes.fromhex(\n")
     for i in range(0, len(blob), 32):
         f.write(f'    "{blob[i:i + 32].hex()}"\n')
     f.write(")\n")
 print(f"noirext: {len(blob)} bytes at {base:#x}; pad_hook {hook:#x}, gfx_present {present:#x}")
 EOF
-rm -f noirpad.o noirgfx.o noir3d.o noirtext.o noirext.exe noirext.bin
+rm -f noirpad.o noirgfx.o noir3d.o noirtext.o noirsprite.o noirext.exe noirext.bin
