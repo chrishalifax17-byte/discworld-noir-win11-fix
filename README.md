@@ -53,6 +53,16 @@ It needs no extra files. Press **Shift+F12** to turn it on or off (remembered; i
 default). It is off with the Pixels filter. If it can't start, the game looks as before and
 `HKEY_CURRENT_USER\SOFTWARE\Perfect Entertainment\Discworld Noir\HD3DStatus` says why.
 
+**AI-upscaled character textures (optional).** The game saves each character texture it
+uses to `remaster\textures\dump\` the first time it uses it. After playing a while, run
+
+```bat
+py -3 remaster\make_hd_textures.py "C:\DiscNoir" "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe"
+```
+
+to upscale them 4× (a few seconds each); the game then uses them, lit by its own lighting,
+so faces and clothes get finer detail. F12 toggles them with the other AI art.
+
 ### HD text (Shift+F11)
 
 Subtitles, conversation choices and hover labels are redrawn sharp at full screen

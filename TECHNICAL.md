@@ -290,6 +290,28 @@ framebuffer objects:
 A frame without polygons keeps the previous list for 50 frames; a new background clears
 it. Shift+F12 toggles (`HD3D` in the settings key); `HD3DStatus` has the counters.
 
+### HD character textures
+
+`r3t_*` in [controller/noirgfx.c](controller/noirgfx.c) identifies each 256×256 texture page
+by an FNV-1a hash of its 65,536 indices. A page seen for the first time is written to
+`remaster\textures\dump\<hash>.bin` (indices, then the model's 22×256 RGB565 shade
+table). [remaster/make_hd_textures.py](remaster/make_hd_textures.py) turns a page into a
+picture using the reference row: the brightest shade row, brightened so its brightest colour
+is 240. Noir's palettes are dark (Lewton's brightest row averages 65 of 255) and the
+upscaler works best on a well-exposed picture. Transparent index 0 is filled from neighbouring
+colours, the page is upscaled 4× with Real-ESRGAN, and the result goes to
+`remaster\textures\hd\<hash>.png`. The game computes the same reference row and
+brightening from the shade table.
+
+When a page with an HD picture is in use, it is copied into a 1024×16384 atlas (one
+1024² cell per page slot). In the high-resolution pass, the colour becomes
+`hd / brightening × rowRatio[shade]`, where `rowRatio` is, per model, shade row and channel,
+the sum of that row's palette over the reference row's. Using one smooth factor per
+lighting level, not a per-colour ratio, avoids blotches from rounding in dark 16-bit
+colours. Transparency and the low-res pass still come from the original indices. F12
+toggles the HD pages with the other AI art; `HD3DStatus` counts pages saved (`saved=`) and
+loaded (`hdtex=`).
+
 ### HD text
 
 Text is a chain of objects, one per character, whose images are small 16-bit bitmaps:

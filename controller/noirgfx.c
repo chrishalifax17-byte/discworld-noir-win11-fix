@@ -111,6 +111,8 @@ WAPI(u32, glCheckFramebufferStatus, u32);
 WAPI(void, glMultiTexCoord2f, u32, float, float);
 WAPI(void, glMultiTexCoord4f, u32, float, float, float, float);
 WAPI(void, glUniform1f, int, float);
+WAPI(void, glUniform1fv, int, int, const float *);
+WAPI(void, glUniform3fv, int, int, const float *);
 /* HD backgrounds: file access and GDI+ PNG decoding */
 WAPI(void *, CreateFileA, const char *, u32, u32, void *, u32, u32, void *);
 WAPI(int, ReadFile, void *, void *, u32, u32 *, void *);
@@ -713,6 +715,10 @@ static const char fs3d_src[] =
     "uniform sampler2D pages;\n"      /* 256 x 256*16 texture indices */
     "uniform sampler2D shades;\n"     /* 256 x 22*4 colours */
     "uniform int hd;\n"
+    "uniform sampler2D hdTex;\n"      /* AI-upscaled pages, 1024 x 1024*16 */
+    "uniform float hdOk[16];\n"
+    "uniform float refGain[4];\n"    /* ... and how much they were brightened */
+    "uniform vec3 rowRatio[88];\n"   /* per model and shade row: brightness / reference row */
     "varying vec4 t;\n"
     "float idx(vec2 p, float page) {\n"
     "  p = mod(floor(p), 256.0);\n"
@@ -741,15 +747,22 @@ static const char fs3d_src[] =
     "  vec4 acc = vec4(0.0);\n"
     "  float i; float w;\n"
     "  i = idx(b, page); w = (1.0 - f.x) * (1.0 - f.y);\n"
-    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  if (i > 0.5) { acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w; }\n"
     "  i = idx(b + vec2(1.0, 0.0), page); w = f.x * (1.0 - f.y);\n"
-    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  if (i > 0.5) { acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w; }\n"
     "  i = idx(b + vec2(0.0, 1.0), page); w = (1.0 - f.x) * f.y;\n"
-    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  if (i > 0.5) { acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w; }\n"
     "  i = idx(b + vec2(1.0, 1.0), page); w = f.x * f.y;\n"
-    "  if (i > 0.5) acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w;\n"
+    "  if (i > 0.5) { acc += vec4(mix(pal(i, rb + s0), pal(i, rb + s1), fs), 1.0) * w; }\n"
     "  if (acc.a < 0.5) discard;\n"   /* transparent texels (index 0) */
-    "  gl_FragColor = vec4(acc.rgb / acc.a, 1.0);\n"
+    "  vec3 lit = acc.rgb / acc.a;\n"
+    "  if (hdOk[int(page)] > 0.5) {\n"   /* HD texture, lit like the game lights the original */
+    "    vec3 hdc = texture2D(hdTex, vec2(fract(t.x / 256.0), (page + fract(t.y / 256.0)) / 16.0)).rgb;\n"
+    "    int mi = int(floor(page / 4.0));\n"
+    "    vec3 rat = mix(rowRatio[mi * 22 + int(s0)], rowRatio[mi * 22 + int(s1)], fs);\n"
+    "    lit = hdc / refGain[mi] * rat;\n"
+    "  }\n"
+    "  gl_FragColor = vec4(lit, 1.0);\n"
     "}\n";
 
 /* Per game texel: r = HD character may be drawn here (dilated by one texel
@@ -805,7 +818,7 @@ static const char fsvis_src[] =
     "}\n";
 
 static u32 g_prog3d, g_progvis;
-static int u3_persp, u3_zr, u3_hd, uv_usebg;
+static int u3_persp, u3_zr, u3_hd, uv_usebg, u3_hdok, u3_refgain, u3_rowratio;
 static u32 g_t_pages, g_t_shades, g_t_lo, g_t_vis, g_t_hi;
 static u32 g_fb_lo, g_fb_vis, g_fb_hi, g_rb_lo, g_rb_hi;
 static int g_hi_w, g_hi_h;
@@ -884,6 +897,9 @@ static void r3d_init(void)
     u3_persp = pglGetUniformLocation(g_prog3d, "persp");
     u3_zr = pglGetUniformLocation(g_prog3d, "zr");
     u3_hd = pglGetUniformLocation(g_prog3d, "hd");
+    u3_hdok = pglGetUniformLocation(g_prog3d, "hdOk");
+    u3_refgain = pglGetUniformLocation(g_prog3d, "refGain");
+    u3_rowratio = pglGetUniformLocation(g_prog3d, "rowRatio");
     pglUseProgram(g_progvis);
     pglUniform1i(pglGetUniformLocation(g_progvis, "tex"), 0);
     pglUniform1i(pglGetUniformLocation(g_progvis, "loChar"), 7);
@@ -918,6 +934,14 @@ static void r3d_init(void)
     g_r3d_ok = 1;
 }
 
+static void r3t_page(int slot, const u8 *page, const u16 *shade);
+static int ref_row(const u16 *shade);
+static int g_r3t_ready, g_r3t_dumped, g_r3t_hd;
+static float g_r3t_ok[R3D_MAXMAT * 4], g_r3t_ref[R3D_MAXMAT], g_r3t_gain[R3D_MAXMAT];
+static float g_r3t_ratio[R3D_MAXMAT * R3D_SHADE_ROWS * 3];
+static void row_ratios(const u16 *shade, int ref, float *out);
+static float ref_gain(const u16 *shade, int ref);
+
 /* A frame arrived: keep its polygons (and upload their textures) if it has any. */
 static void r3d_take(R3SLOT *s)
 {
@@ -942,6 +966,15 @@ static void r3d_take(R3SLOT *s)
             if (s->page_ok[m][k])
                 pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, ((int)m * 4 + k) * 256, 256, 256,
                                  GL_LUMINANCE, GL_UNSIGNED_BYTE, s->pages[m * 4 + k]);
+        if (g_r3t_ready) {                          /* HD textures for this model */
+            g_r3t_ref[m] = (float)ref_row(s->shade[m]);
+            g_r3t_gain[m] = ref_gain(s->shade[m], (int)g_r3t_ref[m]);
+            row_ratios(s->shade[m], (int)g_r3t_ref[m], g_r3t_ratio + m * R3D_SHADE_ROWS * 3);
+            for (int k = 0; k < 4; k++)
+                if (s->page_ok[m][k])
+                    r3t_page((int)m * 4 + k, s->pages[m * 4 + k], s->shade[m]);
+            pglActiveTexture(GL_TEXTURE0 + 5);
+        }
     }
     pglActiveTexture(GL_TEXTURE0);
     u32 *d = (u32 *)g_list;
@@ -965,6 +998,12 @@ static void r3d_polys(int persp)
     pglUniform1i(u3_persp, persp);
     pglUniform1i(u3_hd, persp);
     pglUniform2f(u3_zr, g_zmin, 1.0f / (g_zmax - g_zmin));
+    if (g_r3t_ready) {
+        static const float none[R3D_MAXMAT * 4];
+        pglUniform1fv(u3_hdok, R3D_MAXMAT * 4, persp && g_hd_on ? g_r3t_ok : none);
+        pglUniform1fv(u3_refgain, R3D_MAXMAT, g_r3t_gain);
+        pglUniform3fv(u3_rowratio, R3D_MAXMAT * R3D_SHADE_ROWS, g_r3t_ratio);
+    }
     for (int i = 0; i < g_nlist; i++) {
         const R3POLY *p = &g_list[i];
         pglBegin(GL_TRIANGLE_FAN);
@@ -1043,6 +1082,9 @@ static void r3d_status(void)
     p = put_s(p, " foreign="); p = put_i(p, g_r3_foreign);
     p = put_s(p, " dropped="); p = put_i(p, g_r3_dropped);
     p = put_s(p, " hi="); p = put_i(p, g_hi_w); p = put_s(p, "x"); p = put_i(p, g_hi_h);
+    p = put_s(p, " textures="); p = put_i(p, g_r3t_ready);
+    p = put_s(p, " saved="); p = put_i(p, g_r3t_dumped);
+    p = put_s(p, " hdtex="); p = put_i(p, g_r3t_hd);
     *p++ = 0;
     if (g_hkey)
         pRegSetValueExA(g_hkey, "HD3DStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
@@ -1746,6 +1788,189 @@ static void spr_draw(void)
     pglDisable(GL_BLEND);
 }
 
+/* ---- HD character textures ----
+ * Each 256x256 8-bit texture page the 3D renderer uses is identified by a hash
+ * of its contents.  New pages are saved once to remaster\textures\dump\<hash>.bin
+ * (the 65536 indices followed by the model's 22x256 shade table) so that
+ * remaster\make_hd_textures.py can turn them into pictures and AI-upscale them.
+ * If remaster\textures\hd\<hash>.png (1024x1024) exists it goes into the HD
+ * texture atlas, and the high-resolution pass takes its colour from it, lit
+ * with the game's own lighting: the per-channel ratio between the shade row
+ * the game uses and the reference row the picture was made from. */
+#define R3T_SEEN 2048
+#define R3T_CACHE 24
+#define R3T_SIZE 1024
+WAPI(int, WriteFile, void *, const void *, u32, u32 *, void *);
+WAPI(int, CreateDirectoryA, const char *, void *);
+typedef struct { u32 hash; u32 *px; int last; } R3THD;
+static u32 *g_r3t_seen;
+static int g_r3t_nseen;
+static u32 g_r3t_slot[R3D_PAGES];
+static R3THD g_r3t_cache[R3T_CACHE];
+static u32 g_t_hdpages;
+
+static void r3t_init(void)
+{
+    pWriteFile = (WriteFile_t)ext_proc("kernel32.dll", "WriteFile");
+    pCreateDirectoryA = (CreateDirectoryA_t)ext_proc("kernel32.dll", "CreateDirectoryA");
+    pglUniform1fv = (glUniform1fv_t)pwglGetProcAddress("glUniform1fv");
+    pglUniform3fv = (glUniform3fv_t)pwglGetProcAddress("glUniform3fv");
+    if (!g_r3d_ok || !g_hd_ready || !pWriteFile || !pCreateDirectoryA || !pglUniform1fv || !pglUniform3fv || !pVirtualFree)
+        return;
+    g_r3t_seen = (u32 *)pVirtualAlloc(0, R3T_SEEN * 4, 0x3000, 4);
+    if (!g_r3t_seen)
+        return;
+    char path[300];
+    game_path(path, sizeof path, "remaster\\textures", 0, 0);
+    pCreateDirectoryA(path, 0);
+    game_path(path, sizeof path, "remaster\\textures\\dump", 0, 0);
+    pCreateDirectoryA(path, 0);
+    make_tex(&g_t_hdpages, 12, R3T_SIZE, R3T_SIZE * R3D_PAGES, GL_RGBA8, GL_BGRA, 1);
+    pglActiveTexture(GL_TEXTURE0);
+    pglBindTexture(GL_TEXTURE_2D, g_tex);
+    pglUseProgram(g_prog3d);
+    pglUniform1i(pglGetUniformLocation(g_prog3d, "hdTex"), 12);
+    pglUseProgram(g_prog);
+    g_r3t_ready = 1;
+}
+
+static u32 page_hash(const u8 *page)
+{
+    const u32 *p = (const u32 *)page;
+    u32 h = 2166136261u;
+    for (int i = 0; i < 65536 / 4; i++)
+        h = (h ^ p[i]) * 16777619u;
+    return h;
+}
+
+/* The HD picture is made from the brightest shade row (the first, if several
+ * are equally bright), brightened so that its brightest colour is 240: Noir's
+ * palettes are dark, and the upscaler works best on a well-exposed picture.
+ * Both must match remaster/make_hd_textures.py. */
+static int ref_row(const u16 *shade)
+{
+    u32 best = 0;
+    int ref = 0;
+    for (int r = 0; r < R3D_SHADE_ROWS; r++) {
+        u32 sum = 0;
+        for (int i = 0; i < 256; i++) {
+            u32 c = g_lut[shade[r * 256 + i]];
+            sum += ((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255);
+        }
+        if (sum > best) { best = sum; ref = r; }
+    }
+    return ref;
+}
+
+static float ref_gain(const u16 *shade, int ref)
+{
+    u32 mx = 0;
+    for (int i = 1; i < 256; i++) {
+        u32 c = g_lut[shade[ref * 256 + i]];
+        u32 m = (c >> 16) & 255;
+        if (((c >> 8) & 255) > m) m = (c >> 8) & 255;
+        if ((c & 255) > m) m = c & 255;
+        if (m > mx) mx = m;
+    }
+    float g = mx ? 240.0f / (float)mx : 1.0f;
+    return g < 1.0f ? 1.0f : g > 8.0f ? 8.0f : g;
+}
+
+/* How much brighter each shade row is than the reference row, per channel,
+ * averaged over the whole palette: one smooth factor per lighting level, so
+ * rounding in individual dark 16-bit colours doesn't make the HD texture
+ * blotchy. */
+static void row_ratios(const u16 *shade, int ref, float *out)
+{
+    float rs[3] = { 0, 0, 0 };
+    for (int i = 1; i < 256; i++) {
+        u32 c = g_lut[shade[ref * 256 + i]];
+        rs[0] += (float)((c >> 16) & 255); rs[1] += (float)((c >> 8) & 255); rs[2] += (float)(c & 255);
+    }
+    for (int r = 0; r < R3D_SHADE_ROWS; r++) {
+        float sum[3] = { 0, 0, 0 };
+        for (int i = 1; i < 256; i++) {
+            u32 c = g_lut[shade[r * 256 + i]];
+            sum[0] += (float)((c >> 16) & 255); sum[1] += (float)((c >> 8) & 255); sum[2] += (float)(c & 255);
+        }
+        for (int k = 0; k < 3; k++)
+            out[r * 3 + k] = rs[k] > 0.0f ? sum[k] / rs[k] : 1.0f;
+    }
+}
+
+static void r3t_dump(u32 h, const u8 *page, const u16 *shade)
+{
+    char path[300], name[12];
+    put_hex8(name, h);
+    game_path(path, sizeof path, "remaster\\textures\\dump\\", name, ".bin");
+    void *f = pCreateFileA(path, 0x40000000 /* GENERIC_WRITE */, 0, 0, 1 /* CREATE_NEW */, 0, 0);
+    if (f == (void *)-1)
+        return;                                     /* already saved */
+    u32 n;
+    pWriteFile(f, page, 65536, &n, 0);
+    pWriteFile(f, shade, R3D_SHADE_ROWS * 256 * 2, &n, 0);
+    pCloseHandle(f);
+    g_r3t_dumped++;
+}
+
+static u32 *r3t_hd(u32 h)
+{
+    int free_i = 0;
+    for (int i = 0; i < R3T_CACHE; i++) {
+        if (g_r3t_cache[i].hash == h && g_r3t_cache[i].px) {
+            g_r3t_cache[i].last = g_r3_frames;
+            return g_r3t_cache[i].px;
+        }
+        if (g_r3t_cache[i].last < g_r3t_cache[free_i].last)
+            free_i = i;
+    }
+    char path[300], name[12];
+    put_hex8(name, h);
+    game_path(path, sizeof path, "remaster\\textures\\hd\\", name, ".png");
+    int w = 0, hh = 0;
+    u32 *px = decode_png(path, &w, &hh);
+    if (px && (w != R3T_SIZE || hh != R3T_SIZE)) {
+        pVirtualFree(px, 0, 0x8000);
+        px = 0;
+    }
+    if (!px)
+        return 0;
+    R3THD *e = &g_r3t_cache[free_i];
+    if (e->px)
+        pVirtualFree(e->px, 0, 0x8000);
+    e->hash = h;
+    e->px = px;
+    e->last = g_r3_frames;
+    g_r3t_hd++;
+    return px;
+}
+
+/* A texture page is in atlas slot `slot` this frame. */
+static void r3t_page(int slot, const u8 *page, const u16 *shade)
+{
+    if (!g_r3t_ready)
+        return;
+    u32 h = page_hash(page);
+    if (h == g_r3t_slot[slot] && g_r3t_slot[slot])
+        return;
+    g_r3t_slot[slot] = h;
+    int seen = 0;
+    for (int i = 0; i < g_r3t_nseen && !seen; i++)
+        seen = g_r3t_seen[i] == h;
+    if (!seen) {
+        if (g_r3t_nseen < R3T_SEEN)
+            g_r3t_seen[g_r3t_nseen++] = h;
+        r3t_dump(h, page, shade);
+    }
+    u32 *px = r3t_hd(h);
+    g_r3t_ok[slot] = px ? 1.0f : 0.0f;
+    if (px) {
+        pglActiveTexture(GL_TEXTURE0 + 12);
+        pglTexSubImage2D(GL_TEXTURE_2D, 0, 0, slot * R3T_SIZE, R3T_SIZE, R3T_SIZE, GL_BGRA, GL_UNSIGNED_BYTE, px);
+        pglActiveTexture(GL_TEXTURE0);
+    }
+}
+
 /* Diagnostics: HKCU\...\Discworld Noir\HDArtStatus (REG_SZ). */
 static void spr_status(void)
 {
@@ -1873,6 +2098,7 @@ static u32 __stdcall render_thread(void *arg)
     txt_status();
     spr_init();
     spr_status();
+    r3t_init();
     g_state = 2;
     int last_mode = -1, last_hd = -1, last_r3d = -1, last_txt = -1, st_txt = -1, st_polys = -1, st_ff = -1, st_frames = 0;
     for (;;) {
