@@ -93,6 +93,19 @@ and shown in game in place of the originals:
   all ~11,600 of them, which takes hours).
 - Press **F12** to toggle all of them (remembered). The city map looks as before.
 
+**Upscale what you see.** Most characters other than Lewton are 2D animations, not 3D
+models, and the game has about 9,900 scene pictures, too many to upscale in one go. So the
+game lists each picture it draws that has no HD version yet in
+`remaster\sprites\wanted.txt`. After playing, run
+
+```bat
+py -3 remaster\make_hd_sprites.py "C:\DiscNoir" "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" ".\noir_extract.exe"
+```
+
+and those pictures are upscaled and used from then on. Run `make_hd_textures.py` the same
+way for 3D character textures. A Steam launcher can run both after the game closes, so the
+places and people you visit become HD the next time you play.
+
 No upscaled art is included here. You build it from your own game files:
 
 1. Build the tools (MSYS2 UCRT64, for example):

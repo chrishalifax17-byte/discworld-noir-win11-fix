@@ -224,6 +224,17 @@ half, and anything covering the picture is cut out softly (bilinear blend of the
 per-texel test). The overlay mask from the HD text pass also hides the low-res pictures. F12
 toggles this with the other AI art; `HDArtStatus` has the counters.
 
+When the loader finds no HD file for a picture bigger than 12×12, it appends the handle to
+`remaster\sprites\wanted.txt`. [remaster/make_hd_sprites.py](remaster/make_hd_sprites.py)
+extracts all pictures once into `%LOCALAPPDATA%\noir-hd\sprites`, upscales the wanted ones
+and installs them. Full-screen backgrounds drawn as pictures are listed too, and are reported
+as not found, since they have their own HD path.
+
+Translucent overlays (the conversation menu's tinted panel) can leave scattered texels that
+still equal the original by chance, mostly dark ones. So a texel only counts as shown if its
+whole 3×3 neighbourhood is (each bilinear corner takes the maximum of its neighbourhood's
+"not shown" flags), and the still-on-screen check ignores near-black pixels.
+
 ### Character sharpening
 
 With the Sharp filter and an HD background or movie frame loaded, pixels that don't match

@@ -1421,6 +1421,7 @@ typedef struct {
 typedef struct { s16 x, y; u16 w, h; int c; } SPLIVE;
 
 WAPI(void, glDeleteTextures, int, const u32 *);
+WAPI(int, WriteFile, void *, const void *, u32, u32 *, void *);
 WAPI(int, VirtualFree, void *, u32, u32);
 static SPCACHE *g_spc;
 static SPLIVE *g_spl[2];
@@ -1473,8 +1474,17 @@ static const char fsspr_src[] =
     "    return;\n"
     "  }\n"
     "  vec2 p = t - 0.5, b = floor(p), f = p - b;\n"
-    "  float occ = mix(mix(covered(b), covered(b + vec2(1.0, 0.0)), f.x),\n"
-    "                mix(covered(b + vec2(0.0, 1.0)), covered(b + vec2(1.0, 1.0)), f.x), f.y);\n"
+    "  float c[16];\n"
+    "  for (int j = 0; j < 4; j++)\n"
+    "    for (int i = 0; i < 4; i++)\n"
+    "      c[j * 4 + i] = covered(b + vec2(float(i) - 1.0, float(j) - 1.0));\n"
+    "  float e00 = 0.0, e10 = 0.0, e01 = 0.0, e11 = 0.0;\n"
+    "  for (int j = 0; j < 3; j++)\n"
+    "    for (int i = 0; i < 3; i++) {\n"
+    "      e00 = max(e00, c[j * 4 + i]);       e10 = max(e10, c[j * 4 + i + 1]);\n"
+    "      e01 = max(e01, c[(j + 1) * 4 + i]); e11 = max(e11, c[(j + 1) * 4 + i + 1]);\n"
+    "    }\n"
+    "  float occ = mix(mix(e00, e10, f.x), mix(e01, e11, f.x), f.y);\n"
     "  if (occ > 0.999) discard;\n"
     "  vec2 f2 = f * f, f3 = f2 * f;\n"   /* cubic B-spline coverage of the original */
     "  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;\n"
@@ -1536,6 +1546,26 @@ static u32 *decode_png(const char *path, int *w, int *h)
     return out;
 }
 
+/* A picture with no HD version yet: note its handle in remaster\sprites\wanted.txt
+ * so remaster/make_hd_sprites.py (run by the launcher after playing) can upscale
+ * it.  Pictures a few pixels across are too small for the upscaler. */
+static void spr_want(const SPCACHE *e)
+{
+    if (!pWriteFile || e->w <= 12 || e->h <= 12)
+        return;
+    char path[300], line[12];
+    game_path(path, sizeof path, "remaster\\sprites\\wanted.txt", 0, 0);
+    void *f = pCreateFileA(path, 4 /* FILE_APPEND_DATA */, 1, 0, 4 /* OPEN_ALWAYS */, 0, 0);
+    if (f == (void *)-1)
+        return;
+    char *q = put_hex8(line, e->handle);
+    *q++ = '\r';
+    *q++ = '\n';
+    u32 n;
+    pWriteFile(f, line, (u32)(q - line), &n, 0);
+    pCloseHandle(f);
+}
+
 static u32 __stdcall spr_loader(void *arg)
 {
     (void)arg;
@@ -1558,6 +1588,8 @@ static u32 __stdcall spr_loader(void *arg)
             if (!hd || !sd || w != e->w || h != e->h) {
                 if (hd) pVirtualFree(hd, 0, 0x8000);
                 if (sd) pVirtualFree(sd, 0, 0x8000);
+                if (!hd)
+                    spr_want(e);
                 e->state = SPC_MISSING;
                 continue;
             }
@@ -1579,6 +1611,7 @@ static void spr_init(void)
     if (!g_hd_ready) { g_sp_err = "no HD art support"; return; }
     pglDeleteTextures = (glDeleteTextures_t)ext_proc("opengl32.dll", "glDeleteTextures");
     pVirtualFree = (VirtualFree_t)ext_proc("kernel32.dll", "VirtualFree");
+    pWriteFile = (WriteFile_t)ext_proc("kernel32.dll", "WriteFile");
     if (!pglDeleteTextures || !pVirtualFree) { g_sp_err = "missing functions"; return; }
     g_prog_spr = link(vsspr_src, fsspr_src);
     if (!g_prog_spr) { g_sp_err = "shader"; return; }
@@ -1705,6 +1738,8 @@ static int spr_valid(const SPLIVE *l, const u32 *frame)
             u32 c = e->sd[j * l->w + i];
             if (!c || fx < 0 || fx >= SRC_W)
                 continue;
+            if (((c >> 16) & 255) < 40 && ((c >> 8) & 255) < 40 && (c & 255) < 40)
+                continue;                           /* near black: matches too easily */
             seen++;
             match += ((frame[fy * SRC_W + fx] ^ c) & 0xFFFFFF) == 0;
         }
@@ -1800,7 +1835,6 @@ static void spr_draw(void)
 #define R3T_SEEN 2048
 #define R3T_CACHE 24
 #define R3T_SIZE 1024
-WAPI(int, WriteFile, void *, const void *, u32, u32 *, void *);
 WAPI(int, CreateDirectoryA, const char *, void *);
 typedef struct { u32 hash; u32 *px; int last; } R3THD;
 static u32 *g_r3t_seen;
