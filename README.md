@@ -115,6 +115,9 @@ game's own style. It sets the picture smoothing (Pixel, Sharp or Smooth), the CR
 artwork, HD characters, HD text and the light glow. The hotkeys still work, and the menu and
 the hotkeys share the same saved settings.
 
+**Credits screen.** After the GT Interactive logo, a black screen credits this
+project in the game's own font for 3 seconds. Esc skips it.
+
 No upscaled art is included here. You build it from your own game files:
 
 1. Build the tools (MSYS2 UCRT64, for example):

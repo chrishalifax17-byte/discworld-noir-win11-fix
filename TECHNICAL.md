@@ -281,6 +281,27 @@ boxes (type 7) whose value pointers are the renderer's settings. The game flips 
 itself; `menu_poll` in the main-thread hook maps the slider and CRT box to the filter number,
 follows F11 the other way, and saves when anything changes.
 
+### Credits screen
+
+The title scene shows three full-screen pictures in turn: GT Interactive
+(`0x0A32CC18`), Perfect Entertainment and TWG. `spr_capture` records the handle of the last
+640-wide opaque picture drawn, before it checks whether capture is on. When that handle
+changes away from the GT logo, `gfx_present` (on the game thread, before it converts the
+new frame) builds the credits frame:
+
+- The menu font's handle is at `0x5C265C`. The patch locks it through the game's own LockMem
+  (`0x440F70`, register call). The font is `{xSpacing, ySpacing, xShadow, yShadow,
+  spaceSize, baseColour, OBJ_INIT[6], fontDef[]}`, and `fontDef[c]` is the image handle of
+  character `c`.
+- Each letter is a 16-byte `IMAGE` (with `anioffY` giving the baseline) and Tinsel 3 RLE
+  bits. The letters keep the font's own colours.
+- The letters are written into the frame and into the HD text slot, as if the game had drawn
+  them, so the render thread draws them with the HD text shader on black.
+
+The game thread then waits up to 3 seconds. Esc ends the wait: it is read from the
+thread's keyboard messages, which are removed so the game doesn't skip the next logo. After
+that the frame continues as normal.
+
 ### Character sharpening
 
 With the Sharp filter and an HD background or movie frame loaded, pixels that don't match

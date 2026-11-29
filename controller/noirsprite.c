@@ -15,10 +15,13 @@
 #include "noirext.h"
 
 SPSLOT *volatile spr_cur;          /* slot of the frame being drawn, 0 = capture off */
+volatile u32 spr_bg_handle;        /* last full-screen picture drawn (credits screen) */
 
 void spr_capture(const u8 *obj)
 {
     SPSLOT *s = spr_cur;
+    if ((*(const u32 *)obj & 0xBF) == 0x08 && *(const int *)(obj + 0x0C) == 640)
+        spr_bg_handle = *(const u32 *)(obj + 0x14);
     if (!s)
         return;
     int lclip = *(const int *)(obj + 0x1C), tclip = *(const int *)(obj + 0x24);

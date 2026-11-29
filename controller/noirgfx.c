@@ -55,6 +55,9 @@ WAPI(int, GetClientRect, void *, RECT32 *);
 WAPI(int, ClientToScreen, void *, PT32 *);
 WAPI(short, GetAsyncKeyState, int);
 WAPI(void *, GetForegroundWindow, void);
+WAPI(u32, GetTickCount, void);
+WAPI(void, Sleep, u32);
+WAPI(int, PeekMessageA, void *, void *, u32, u32, u32);
 WAPI(int, ChoosePixelFormat, void *, const PFD *);
 WAPI(int, SetPixelFormat, void *, int, const PFD *);
 WAPI(int, SwapBuffers, void *);
@@ -166,6 +169,7 @@ static volatile int g_txt_on = 1;   /* HD text enabled (Shift+F11) */
 static volatile int g_txt_ok;       /* render thread has set up HD text */
 static volatile int g_glow_on = 1;  /* light glow and rays (F9) */
 static int g_prev_f9;
+static volatile int g_credits;      /* the frame is the credits screen */
 static TXSLOT *g_txslot[3];         /* letter capture, one per frame slot */
 
 #define NEWFLAG 4u
@@ -178,6 +182,7 @@ static int resolve_all(void)
     R("kernel32.dll", VirtualAlloc);
     R("user32.dll", GetDC); R("user32.dll", GetClientRect); R("user32.dll", ClientToScreen);
     R("user32.dll", GetAsyncKeyState); R("user32.dll", GetForegroundWindow);
+    R("user32.dll", PeekMessageA); R("kernel32.dll", GetTickCount); R("kernel32.dll", Sleep);
     R("gdi32.dll", ChoosePixelFormat); R("gdi32.dll", SetPixelFormat); R("gdi32.dll", SwapBuffers);
     R("advapi32.dll", RegCreateKeyExA); R("advapi32.dll", RegQueryValueExA);
     R("advapi32.dll", RegSetValueExA); R("advapi32.dll", RegCloseKey);
@@ -2464,12 +2469,14 @@ static void draw(void)
     pglUniform1i(u_use3d, use3d);
     pglUniform1i(u_usetxt, usetxt);
     pglUniform2f(u_out, (float)w, (float)h);
-    pglBegin(GL_QUADS);
-    pglTexCoord2f(0.0f, 1.0f); pglVertex2f(-1.0f, -1.0f);
-    pglTexCoord2f(1.0f, 1.0f); pglVertex2f(1.0f, -1.0f);
-    pglTexCoord2f(1.0f, 0.0f); pglVertex2f(1.0f, 1.0f);
-    pglTexCoord2f(0.0f, 0.0f); pglVertex2f(-1.0f, 1.0f);
-    pglEnd();
+    if (!(g_credits && usetxt && txt_active())) {  /* credits: only the HD letters on black */
+        pglBegin(GL_QUADS);
+        pglTexCoord2f(0.0f, 1.0f); pglVertex2f(-1.0f, -1.0f);
+        pglTexCoord2f(1.0f, 1.0f); pglVertex2f(1.0f, -1.0f);
+        pglTexCoord2f(1.0f, 0.0f); pglVertex2f(1.0f, 1.0f);
+        pglTexCoord2f(0.0f, 0.0f); pglVertex2f(-1.0f, 1.0f);
+        pglEnd();
+    }
     if (usetxt && spr_active())
         spr_draw();
     if (usetxt && txt_active())
@@ -2652,11 +2659,214 @@ static int convert(void *src, void *dst)
     return ok;
 }
 
+/* ---- credits screen after the GT Interactive logo ----
+ * The title scene shows three full-screen pictures: GT Interactive, Perfect
+ * Entertainment and TWG.  When the GT logo (image handle GT_LOGO, recorded by
+ * noirsprite.c) gives way to the next picture, gfx_present first shows a black
+ * frame with our credits for 3 seconds (Esc skips) and then carries on.  The
+ * letters come from the game's own menu font (handle at 0x5C265C), decoded from
+ * memory, and are handed to the HD text path like letters the game drew. */
+#define GT_LOGO 0x0A32CC18u
+#define CR_MAXPX 24000
+static int g_cr_state;              /* 0 before the GT logo, 1 during it, 2 done */
+static u32 g_cr_start;
+
+static const char *const g_cr_lines[] = {
+    "Enhancements and Windows 11",
+    "compatibility by Chris King",
+    "",
+    "built on foundational work",
+    "from Nathan Baggs",
+};
+
+static u32 lockmem(u32 handle)      /* the game's LockMem (Borland register call) */
+{
+    u32 r;
+    __asm__ volatile("call *%1" : "=a"(r) : "r"(0x440F70), "a"(handle) : "ecx", "edx", "memory", "cc");
+    return r;
+}
+
+typedef struct { u16 w, h; s16 ox, oy; const u16 *px; } CRGLYPH;
+
+/* Tinsel 3 RLE: per row, u16 counts; bit 15 = run of one colour, else literals. */
+static int cr_decode(u32 handle, CRGLYPH *g, u16 *out, int room)
+{
+    if (!handle || (handle >> 25) >= *(const u32 *)0x5B9E94)
+        return 0;
+    const u8 *img = (const u8 *)lockmem(handle);
+    int w = *(const s16 *)img, h = *(const s16 *)(img + 2);
+    if (w <= 0 || h <= 0 || w > TX_MAXDIM || h > TX_MAXDIM || w * h > room)
+        return 0;
+    const u16 *src = (const u16 *)lockmem(*(const u32 *)(img + 8));
+    int rle = *(const s16 *)(img + 12);
+    for (int y = 0; y < h; y++) {
+        int x = 0;
+        while (x < w) {
+            if (!rle) { out[y * w + x++] = *src++; continue; }
+            u16 n = *src++;
+            if (n & 0x8000) {
+                u16 v = *src++;
+                for (n &= 0x7FFF; n-- && x < w;)
+                    out[y * w + x++] = v;
+            } else {
+                while (n-- && x < w)
+                    out[y * w + x++] = *src++;
+            }
+        }
+    }
+    g->w = (u16)w; g->h = (u16)h;
+    g->ox = *(const s16 *)(img + 4); g->oy = *(const s16 *)(img + 6);
+    g->px = out;
+    return w * h;
+}
+
+/* Lay the lines out in the font, write the frame and the letter list. */
+static int cr_build(u32 *frame, TXSLOT *slot)
+{
+    u8 *mem = (u8 *)pVirtualAlloc(0, CR_MAXPX * 2 + 128 * sizeof(CRGLYPH) + 128, 0x3000, 4);
+    if (!mem)
+        return 0;                                   /* (once per run; not freed) */
+    u16 *pool = (u16 *)mem;
+    CRGLYPH *gl = (CRGLYPH *)(mem + CR_MAXPX * 2);
+    u8 *have = (u8 *)(gl + 128);
+    u32 hfont = *(const u32 *)0x5C265C;
+    if (!hfont || (hfont >> 25) >= *(const u32 *)0x5B9E94)
+        return 0;
+    const int *font = (const int *)lockmem(hfont);
+    const u32 *defs = (const u32 *)(font + 12);
+    int xsp = font[0], space = font[4] + 3, used = 0;
+    for (int i = 0; i < SRC_W * SRC_H; i++)
+        frame[i] = 0xFF000000u;
+    if (slot)
+        slot->n = slot->used = slot->dropped = 0;
+    int nl = (int)(sizeof g_cr_lines / sizeof g_cr_lines[0]), pitch = 24;
+    int y0 = (SRC_H - nl * pitch) / 2;
+    for (int l = 0; l < nl; l++) {
+        const char *s = g_cr_lines[l];
+        int width = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            int x = (SRC_W - width) / 2, pen = 0;
+            for (const u8 *c = (const u8 *)s; *c; c++) {
+                if (*c == ' ' || *c >= 128) { pen += space; continue; }
+                if (!have[*c]) {
+                    int n = cr_decode(defs[*c], &gl[*c], pool + used, CR_MAXPX - used);
+                    have[*c] = n ? 1 : 2;
+                    used += n;
+                }
+                if (have[*c] != 1) { pen += space; continue; }
+                const CRGLYPH *g = &gl[*c];
+                if (pass == 1) {
+                    int gx = x + pen, gy = y0 + l * pitch - g->oy;
+                    for (int j = 0; j < g->h; j++)
+                        for (int i = 0; i < g->w; i++) {
+                            u16 p = g->px[j * g->w + i];
+                            int fx = gx + i, fy = gy + j;
+                            if (p != 0xF81F && fx >= 0 && fy >= 0 && fx < SRC_W && fy < SRC_H)
+                                frame[fy * SRC_W + fx] = g_lut[p];
+                        }
+                    u32 np = (u32)g->w * g->h;
+                    if (slot && slot->n < TX_MAXG && slot->used + np <= TX_POOL) {
+                        TXGLYPH *t = &slot->g[slot->n++];
+                        t->x = (s16)gx; t->y = (s16)gy; t->w = g->w; t->h = g->h;
+                        t->src = (u32)g->px; t->off = slot->used;
+                        t->base = 0xF81F; t->colour = 0;
+                        for (u32 k = 0; k < np; k++)
+                            slot->px[slot->used + k] = g->px[k];
+                        slot->used += np;
+                    }
+                }
+                pen += g->w + xsp;
+            }
+            width = pen;
+        }
+    }
+    return 1;
+}
+
+static void publish(void);
+
+/* Called before each frame is presented: watch for the end of the GT logo. */
+static void credits_check(void)
+{
+    if (g_cr_state == 2)
+        return;
+    u32 bg = spr_bg_handle;
+    if (!g_cr_start)
+        g_cr_start = pGetTickCount();
+    if (bg == GT_LOGO) {
+        g_cr_state = 1;
+        return;
+    }
+    if (g_cr_state == 0) {
+        if (pGetTickCount() - g_cr_start > 30000)
+            g_cr_state = 2;                     /* no logo this time (e.g. -skip) */
+        return;
+    }
+    if (!bg)
+        return;
+    g_cr_state = 2;                             /* the logo has gone: our turn */
+    if (!cr_build(g_buf[g_prod], g_txt_ok && g_txt_on ? g_txslot[g_prod] : 0))
+        return;
+    if (g_spr_ok)
+        g_spslot[g_prod]->n = 0;
+    if (g_r3d_ok)
+        g_r3slot[g_prod]->npolys = 0;
+    g_credits = 1;
+    publish();
+    u32 t0 = pGetTickCount(), msg[7];
+    int skip = 0;
+    while (!skip && pGetTickCount() - t0 < 3000) {
+        /* keyboard messages for this (the game's) thread: Esc skips; none reach the game */
+        while (pPeekMessageA(msg, 0, 0x100 /* WM_KEYFIRST */, 0x109, 1 /* PM_REMOVE */))
+            if (msg[1] == 0x100 /* WM_KEYDOWN */ && msg[2] == 0x1B)
+                skip = 1;
+        if ((pGetAsyncKeyState(0x1B) & 0x8000) && pGetForegroundWindow() == GAME_HWND)
+            skip = 1;
+        pSleep(10);
+    }
+    for (int i = 0; i < 100 && (pGetAsyncKeyState(0x1B) & 0x8000); i++)
+        pSleep(10);                             /* until Esc is let go */
+    while (pPeekMessageA(msg, 0, 0x100, 0x109, 1))
+        ;
+    g_credits = 0;
+}
+
+/* Hand the frame in g_buf[g_prod] (and its capture slots) to the render thread
+ * and start capturing the next one. */
+static void publish(void)
+{
+    g_prod = __sync_lock_test_and_set(&g_shared, g_prod | NEWFLAG) & 3;
+    if (g_r3d_ok && g_r3d_on) {         /* 3D polygons drawn from now on go with the next frame */
+        R3SLOT *s = g_r3slot[g_prod];
+        s->npolys = s->nmats = s->dropped = s->foreign = 0;
+        r3d_cur = s;
+    } else {
+        r3d_cur = 0;
+    }
+    if (g_txt_ok && g_txt_on) {         /* letters drawn from now on go with the next frame */
+        TXSLOT *t = g_txslot[g_prod];
+        t->n = t->used = t->dropped = 0;
+        txt_cur = t;
+    } else {
+        txt_cur = 0;
+    }
+    if (g_spr_ok && g_hd_on) {          /* pictures drawn from now on go with the next frame */
+        SPSLOT *t = g_spslot[g_prod];
+        t->n = t->dropped = 0;
+        spr_cur = t;
+    } else {
+        spr_cur = 0;
+    }
+    pSetEvent(g_event);
+}
+
 /* Called in place of primary->Blt(&dest, backbuffer, NULL, flags, fx). */
 int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 flags, void *fx)
 {
     if (g_state == 0)
         start();
+    if (g_state == 2)
+        credits_check();
     if (g_state == 2 && src && convert(src, dst)) {
         if (g_spr_ok && spr_cur != g_spslot[g_prod])
             g_spslot[g_prod]->n = 0;        /* captured while HD art was off */
@@ -2664,29 +2874,7 @@ int __stdcall gfx_present(void *dst, void *drect, void *src, void *srect, u32 fl
             g_txslot[g_prod]->n = 0;        /* captured while HD text was off */
         if (g_r3d_ok && r3d_cur != g_r3slot[g_prod])
             g_r3slot[g_prod]->npolys = 0;   /* captured while 3D was off: nothing valid */
-        g_prod = __sync_lock_test_and_set(&g_shared, g_prod | NEWFLAG) & 3;
-        if (g_r3d_ok && g_r3d_on) {         /* 3D polygons drawn from now on go with the next frame */
-            R3SLOT *s = g_r3slot[g_prod];
-            s->npolys = s->nmats = s->dropped = s->foreign = 0;
-            r3d_cur = s;
-        } else {
-            r3d_cur = 0;
-        }
-        if (g_txt_ok && g_txt_on) {         /* letters drawn from now on go with the next frame */
-            TXSLOT *t = g_txslot[g_prod];
-            t->n = t->used = t->dropped = 0;
-            txt_cur = t;
-        } else {
-            txt_cur = 0;
-        }
-        if (g_spr_ok && g_hd_on) {          /* pictures drawn from now on go with the next frame */
-            SPSLOT *t = g_spslot[g_prod];
-            t->n = t->dropped = 0;
-            spr_cur = t;
-        } else {
-            spr_cur = 0;
-        }
-        pSetEvent(g_event);
+        publish();
         return 0;
     }
     void **vt = *(void ***)dst;

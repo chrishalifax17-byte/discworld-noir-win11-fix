@@ -76,5 +76,6 @@ typedef struct {
     SPDRAW d[SP_MAXD];
 } SPSLOT;
 extern SPSLOT *volatile spr_cur;
+extern volatile u32 spr_bg_handle;  /* last full-screen picture drawn */
 
 #endif
