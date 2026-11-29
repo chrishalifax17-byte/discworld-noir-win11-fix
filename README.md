@@ -121,6 +121,12 @@ No upscaled art is included here. You build it from your own game files:
    powershell -ExecutionPolicy Bypass -File remaster\make_hd_backgrounds.ps1 -GameDir "C:\DiscNoir" -RealEsrgan "C:\Tools\realesrgan\realesrgan-ncnn-vulkan.exe" -Extractor ".\noir_extract.exe" -BmvDecoder ".\bmv_extract.exe" -Movies -Art
    ```
 
+   For crisper backgrounds, also put `ultrasharp-4x.param` and `ultrasharp-4x.bin` (from
+   [Upscayl's models](https://github.com/upscayl/upscayl/tree/main/resources/models)) in
+   Real-ESRGAN's `models` folder and add `-DetailModel ultrasharp-4x`. The two upscales are
+   blended half and half: the standard model alone smooths walls and wood into a plastic
+   look, and UltraSharp alone is noisy. This adds about 30 minutes.
+
 If HD backgrounds don't appear, the game writes a diagnostic line to
 `HKEY_CURRENT_USER\SOFTWARE\Perfect Entertainment\Discworld Noir\HDStatus`.
 

@@ -163,6 +163,12 @@ hImgBits, isRLE, colorFlags`) inside the LZSS-compressed scene files. `hImgBits`
 ScummVM's `noir/lzss.cpp`), scans for screen-sized non-RLE `IMAGE` records whose pixels lie
 in the same file, and writes them as PNG.
 
+With `-DetailModel` (e.g. `ultrasharp-4x`), `make_hd_backgrounds.ps1` upscales the
+backgrounds a second time with that model and averages the two results. realesrgan-x4plus
+removes most painted texture (wood grain, brickwork); UltraSharp keeps it but adds
+blocky noise. The 50/50 mix keeps x4plus's clean edges with much of the texture, and
+the average brightness stays within one level of the original.
+
 [remaster/make_index.py](remaster/make_index.py) records 256 sample pixels per background on
 a 16×16 grid, expanded from 565 exactly as the renderer expands the game's frame, in
 `remaster/index.bin`.

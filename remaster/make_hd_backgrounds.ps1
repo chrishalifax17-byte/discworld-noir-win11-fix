@@ -29,6 +29,10 @@
 .PARAMETER Art          Also build HD menu art (title screen layers, notebook entries)
 .PARAMETER ArtSources   Game files whose pictures -Art upscales (default: the menus);
                         "*" for every 2D picture in the game
+.PARAMETER DetailModel  Optional second Real-ESRGAN model for the backgrounds (e.g.
+                        ultrasharp-4x, from Upscayl's ncnn models, put in Real-ESRGAN's
+                        models folder). Its result is blended 50/50 with realesrgan-x4plus:
+                        x4plus alone smooths painted texture, UltraSharp alone is noisy.
 .PARAMETER WorkDir      Scratch folder for the extracted and upscaled images
 #>
 param(
@@ -39,6 +43,7 @@ param(
   [switch]$Movies,
   [switch]$Art,
   [string[]]$ArtSources = @("dw3.scn", "title.scn", "english.scn"),
+  [string]$DetailModel = "",
   [string]$WorkDir = (Join-Path $env:TEMP "noir-hd-work")
 )
 $ErrorActionPreference = "Stop"
@@ -53,6 +58,29 @@ if ($LASTEXITCODE -ne 0) { throw "noir_extract failed" }
 Step "Upscaling backgrounds with Real-ESRGAN (this takes a while)..."
 & $RealEsrgan -i $sd -o $hd -n realesrgan-x4plus -s 4 -f png
 if ($LASTEXITCODE -ne 0) { throw "Real-ESRGAN failed" }
+if ($DetailModel) {
+  $hd2 = Join-Path $WorkDir "hd_detail"
+  New-Item -ItemType Directory -Force $hd2 | Out-Null
+  Step "Upscaling backgrounds again with $DetailModel..."
+  & $RealEsrgan -i $sd -o $hd2 -n $DetailModel -s 4 -f png
+  if ($LASTEXITCODE -ne 0) { throw "Real-ESRGAN ($DetailModel) failed" }
+  Step "Blending the two upscales 50/50..."
+  Add-Type -AssemblyName System.Drawing
+  foreach ($f in Get-ChildItem (Join-Path $hd "*.png")) {
+    $d = Join-Path $hd2 $f.Name
+    if (-not (Test-Path $d)) { continue }
+    $a = [System.Drawing.Image]::FromFile($f.FullName); $b = [System.Drawing.Image]::FromFile($d)
+    $c = New-Object System.Drawing.Bitmap $a.Width, $a.Height, ([System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $g = [System.Drawing.Graphics]::FromImage($c)
+    $g.DrawImage($a, 0, 0, $a.Width, $a.Height)
+    $cm = New-Object System.Drawing.Imaging.ColorMatrix; $cm.Matrix33 = 0.5
+    $ia = New-Object System.Drawing.Imaging.ImageAttributes; $ia.SetColorMatrix($cm)
+    $g.DrawImage($b, (New-Object System.Drawing.Rectangle 0, 0, $a.Width, $a.Height), 0, 0, $b.Width, $b.Height,
+                 [System.Drawing.GraphicsUnit]::Pixel, $ia)
+    $g.Dispose(); $a.Dispose(); $b.Dispose()
+    $c.Save($f.FullName, [System.Drawing.Imaging.ImageFormat]::Png); $c.Dispose()
+  }
+}
 Step "Packaging backgrounds into $GameDir\remaster ..."
 & py -3 (Join-Path $PSScriptRoot "make_index.py") $sd $hd $GameDir
 if ($LASTEXITCODE -ne 0) { throw "make_index.py failed" }
