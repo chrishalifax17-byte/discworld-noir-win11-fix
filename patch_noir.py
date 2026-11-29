@@ -168,6 +168,22 @@ TEXT_WRITERS = ((0x05, 0x4163BA), (0x45, 0x41640D))
 # each also with clipping (+0x40).
 PICTURE_WRITERS = ((0x01, 0x4268C2), (0x02, 0x415FA4), (0x08, 0x423E18),
                    (0x41, 0x426919), (0x42, 0x416008), (0x48, 0x423E60))
+# F1 menu (TECHNICAL.md, "Graphics menu"): the six-button main menu's unused
+# debug entry (function 9 = open menu 6) becomes "Graphics", menu 6 becomes our
+# page, and two string lookups learn our labels.
+MENU_SIX_ENTRY = 0x479070 + 4 * 40          # (1, 9, 1, 24, 33, 160, 290, 26, 0, 0)
+MENU_SIX_ENTRY_ORIG = struct.pack("<10i", 1, 9, 1, 24, 33, 160, 290, 26, 0, 0)
+MENU_PICK_SIX = 0x43D52D                    # jnz -> jmp: always the six-button menu
+MENU_PICK_SIX_ORIG = bytes.fromhex("750c")
+MENU_SIX_OPEN = 0x43D485                    # mov eax, 0x479660 (menu 6 header)
+MENU_SIX_OPEN_ORIG = bytes.fromhex("b860964700")
+SYSSTRING = 0x45E628
+SYSSTRING_ORIG = bytes.fromhex("558bec5753")
+LOADSTRINGRES = 0x45E4E8
+LOADSTRINGRES_ORIG = bytes.fromhex("558bec5757")
+MENU_PANEL_CASE6 = 0x478C00 + 6 * 4         # panel picture switch: menu 6 -> as menu 5 (large)
+MENU_PANEL_CASE6_ORIG = struct.pack("<I", 0x439061)
+MENU_PANEL_LARGE = 0x439074
 
 
 def load_ext():
@@ -210,8 +226,23 @@ def patch_extensions(data, va_to_off, cave_va, ext):
         if struct.unpack_from("<I", data, off)[0] != writer:
             sys.exit(f"Picture writer entry for draw type {dtype:#x} differs; not patching.")
         text_entries.append((off, ext.HOOKSPR[dtype]))
+    menu = [(MENU_SIX_ENTRY, MENU_SIX_ENTRY_ORIG), (MENU_PICK_SIX, MENU_PICK_SIX_ORIG),
+            (MENU_SIX_OPEN, MENU_SIX_OPEN_ORIG), (SYSSTRING, SYSSTRING_ORIG),
+            (LOADSTRINGRES, LOADSTRINGRES_ORIG), (MENU_PANEL_CASE6, MENU_PANEL_CASE6_ORIG)]
+    for va, orig in menu:
+        off = va_to_off(va)
+        if bytes(data[off:off + len(orig)]) != orig:
+            sys.exit(f"Menu code/data at {va:#x} differs; not patching.")
     boff = va_to_off(ext.BASE)
     data[boff:boff + len(ext.BLOB)] = ext.BLOB
+    # Fix 9: "Graphics" in the F1 menu
+    struct.pack_into("<10i", data, va_to_off(MENU_SIX_ENTRY), 1, 9, 0, ext.MENU_GFX_LABEL,
+                     33, 160, 290, 26, 0, 0)
+    data[va_to_off(MENU_PICK_SIX)] = 0xEB
+    struct.pack_into("<I", data, va_to_off(MENU_PANEL_CASE6), MENU_PANEL_LARGE)
+    struct.pack_into("<I", data, va_to_off(MENU_SIX_OPEN) + 1, ext.MENU_GFX)
+    for va, hook in ((SYSSTRING, ext.MENU_SYSSTR), (LOADSTRINGRES, ext.MENU_LOADSTR)):
+        data[va_to_off(va):va_to_off(va) + 5] = b"\xe9" + struct.pack("<i", hook - (va + 5))
     for off, site, hook in filler_calls:      # Fix 6: capture 3D character polygons
         data[off:off + 5] = b"\xe8" + struct.pack("<i", hook - (site + 5))
     for off, hook in text_entries:            # Fixes 7-8: capture letters and pictures

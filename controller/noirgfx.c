@@ -261,6 +261,104 @@ static void settings_save(void)
     }
 }
 
+
+/* ---- "Graphics" page in the game's F1 menu ----
+ * The game's menus are tables of 40-byte boxes (type, function, text method,
+ * text, x, y, w, h, value pointer, image) behind a 24-byte header (x, y, extra
+ * window, boxes, count, heading).  patch_noir.py turns the unused debug entry of
+ * the six-button main menu into "Graphics" (its function opens menu 6) and points
+ * menu 6 at g_menu_gfx below.  Tick boxes flip *value themselves; gfx_poll
+ * notices and saves.  Labels use string numbers >= 100, which the hooks on
+ * SysString (0x45E628) and LoadStringRes (0x45E4E8) turn into our own text. */
+typedef struct { int type, func, tm, text, x, y, w, h; volatile int *val; int image; } MENUBOX;
+typedef struct { int x, y, extra; MENUBOX *box; int n, heading; } MENUINIT;
+
+static int g_menu_smooth = 1;        /* slider: 0 Pixel, 1 Sharp, 2 Smooth */
+static int g_menu_crt;               /* tick box: CRT look */
+static const char *const g_menu_str[] = {
+    "Graphics", "Picture Smoothing", "HD Artwork", "HD Characters", "HD Text",
+    "Light Glow", "CRT Look",
+};
+const char menu_gfx_label[] = "Graphics";
+
+static MENUBOX g_menu_boxes[] = {
+    { 4, 0, 1, 101, 280, 60, 2, 1, &g_menu_smooth, 0 },
+    { 7, 0, 1, 102, 76, 135, 49, 45, &g_hd_on, 0 },
+    { 7, 0, 1, 103, 256, 135, 49, 45, &g_r3d_on, 0 },
+    { 7, 0, 1, 104, 436, 135, 49, 45, &g_txt_on, 0 },
+    { 7, 0, 1, 105, 166, 228, 49, 45, &g_glow_on, 0 },
+    { 7, 0, 1, 106, 346, 228, 49, 45, &g_menu_crt, 0 },
+};
+MENUINIT menu_gfx = { 40, 16, 0, g_menu_boxes, 6, 100 };
+
+/* LoadStringRes(id, buf, len) for our ids; returns the length. */
+int menu_string(u32 id, char *buf, int len)
+{
+    u32 i = id - 0x7FFF0000u - 100;
+    const char *s = i < sizeof g_menu_str / sizeof g_menu_str[0] ? g_menu_str[i] : "";
+    int n = 0;
+    while (s[n] && n < len - 1) {
+        buf[n] = s[n];
+        n++;
+    }
+    if (len > 0)
+        buf[n] = 0;
+    return n;
+}
+
+__asm__(
+    ".text\n"
+    ".globl _menu_sysstr_hook\n"
+    "_menu_sysstr_hook:\n"             /* SysString(eax = index) */
+    "  cmpl $100, %eax\n  jl 1f\n"
+    "  addl $0x7FFF0000, %eax\n  ret\n"
+    "1:\n  pushl %ebp\n  movl %esp, %ebp\n  pushl %edi\n  pushl %ebx\n"
+    "  pushl $0x45E62D\n  ret\n"
+    ".globl _menu_loadstr_hook\n"
+    "_menu_loadstr_hook:\n"            /* LoadStringRes(eax = id, edx = buf, ecx = len) */
+    "  cmpl $0x7FFF0064, %eax\n  jb 2f\n  cmpl $0x7FFF00C8, %eax\n  jae 2f\n"
+    "  pushl %ecx\n  pushl %edx\n  pushl %eax\n  call _menu_string\n  addl $12, %esp\n  ret\n"
+    "2:\n  pushl %ebp\n  movl %esp, %ebp\n  pushl %edi\n  pushl %edi\n"
+    "  pushl $0x45E4ED\n  ret\n");
+
+static const int g_smooth_mode[3] = { 2, 0, 1 };   /* slider -> filter */
+
+static void menu_from_mode(void)
+{
+    if (g_mode == 3) {
+        g_menu_crt = 1;
+    } else {
+        g_menu_crt = 0;
+        g_menu_smooth = g_mode == 2 ? 0 : g_mode == 0 ? 1 : 2;
+    }
+}
+
+/* Main thread: apply and save what the menu (or a hotkey) changed. */
+static void menu_poll(void)
+{
+    static int init, l_smooth, l_crt, l_mode, l_hd, l_r3d, l_txt, l_glow;
+    if (!init) {
+        menu_from_mode();
+        init = 1;
+        l_smooth = g_menu_smooth; l_crt = g_menu_crt; l_mode = g_mode;
+        l_hd = g_hd_on; l_r3d = g_r3d_on; l_txt = g_txt_on; l_glow = g_glow_on;
+        return;
+    }
+    if (g_menu_smooth < 0) g_menu_smooth = 0;
+    if (g_menu_smooth > 2) g_menu_smooth = 2;
+    if (g_menu_smooth != l_smooth || g_menu_crt != l_crt)
+        g_mode = g_menu_crt ? 3 : g_smooth_mode[g_menu_smooth];
+    else if (g_mode != l_mode)
+        menu_from_mode();                          /* F11 */
+    if (g_mode != l_mode || g_hd_on != l_hd || g_r3d_on != l_r3d || g_txt_on != l_txt ||
+        g_glow_on != l_glow) {
+        settings_save();
+        pSetEvent(g_event);
+    }
+    l_smooth = g_menu_smooth; l_crt = g_menu_crt; l_mode = g_mode;
+    l_hd = g_hd_on; l_r3d = g_r3d_on; l_txt = g_txt_on; l_glow = g_glow_on;
+}
+
 /* ---- shaders ---- */
 static const char vs_src[] =
     "#version 110\n"
@@ -2629,4 +2727,5 @@ void gfx_poll(void)
         pSetEvent(g_event);
     }
     g_prev_f9 = down9;
+    menu_poll();
 }

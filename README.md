@@ -110,6 +110,11 @@ places and people you visit become HD the next time you play.
 brightest lights send faint rays through the rain and fog. It is worked out from each frame,
 so it needs no extra files. F9 turns it on and off; the setting is saved.
 
+**Graphics menu.** The game's F1 menu has a **Graphics** entry above Quit Playing, in the
+game's own style. It sets the picture smoothing (Pixel, Sharp or Smooth), the CRT look, HD
+artwork, HD characters, HD text and the light glow. The hotkeys still work, and the menu and
+the hotkeys share the same saved settings.
+
 No upscaled art is included here. You build it from your own game files:
 
 1. Build the tools (MSYS2 UCRT64, for example):

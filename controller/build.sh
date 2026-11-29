@@ -39,12 +39,16 @@ HOOKSPR_08=$(sym _spr_hook_08)
 HOOKSPR_41=$(sym _spr_hook_41)
 HOOKSPR_42=$(sym _spr_hook_42)
 HOOKSPR_48=$(sym _spr_hook_48)
+MENU_SYSSTR=$(sym _menu_sysstr_hook)
+MENU_LOADSTR=$(sym _menu_loadstr_hook)
+MENU_GFX=$(sym _menu_gfx)
+MENU_GFX_LABEL=$(sym _menu_gfx_label)
 BSS_END=0x$(nm noirext.exe | awk '$2 ~ /[Bb]/ { print $1 }' | sort | tail -1)
 PY=python3
 command -v py >/dev/null 2>&1 && PY="py -3"
-$PY - "$BASE" "$BSS" "$HOOK" "$PRESENT" "$HOOK3D_A" "$HOOK3D_B" "$HOOKTXT_A" "$HOOKTXT_B" "$HOOKSPR_01" "$HOOKSPR_02" "$HOOKSPR_08" "$HOOKSPR_41" "$HOOKSPR_42" "$HOOKSPR_48" "$BSS_END" <<'EOF'
+$PY - "$BASE" "$BSS" "$HOOK" "$PRESENT" "$HOOK3D_A" "$HOOK3D_B" "$HOOKTXT_A" "$HOOKTXT_B" "$HOOKSPR_01" "$HOOKSPR_02" "$HOOKSPR_08" "$HOOKSPR_41" "$HOOKSPR_42" "$HOOKSPR_48" "$MENU_SYSSTR" "$MENU_LOADSTR" "$MENU_GFX" "$MENU_GFX_LABEL" "$BSS_END" <<'EOF'
 import sys
-base, bss, hook, present, hook3d_a, hook3d_b, hooktxt_a, hooktxt_b, hs01, hs02, hs08, hs41, hs42, hs48, bss_end = (int(a, 16) for a in sys.argv[1:])
+base, bss, hook, present, hook3d_a, hook3d_b, hooktxt_a, hooktxt_b, hs01, hs02, hs08, hs41, hs42, hs48, m_sys, m_load, m_gfx, m_label, bss_end = (int(a, 16) for a in sys.argv[1:])
 assert bss_end < bss + 0x2000 - 0x100, f".bss reaches {bss_end:#x}"
 blob = open("noirext.bin", "rb").read()
 assert base + len(blob) <= bss, f"code ({len(blob)} bytes) runs into .bss"
@@ -54,6 +58,7 @@ with open("../noirext_blob.py", "w") as f:
     f.write(f"HOOK3D_A = {hook3d_a:#x}\nHOOK3D_B = {hook3d_b:#x}\n")
     f.write(f"HOOKTXT_A = {hooktxt_a:#x}\nHOOKTXT_B = {hooktxt_b:#x}\n")
     f.write("HOOKSPR = {" + ", ".join(f"0x{t}: {v:#x}" for t, v in (("01", hs01), ("02", hs02), ("08", hs08), ("41", hs41), ("42", hs42), ("48", hs48))) + "}\n")
+    f.write(f"MENU_SYSSTR = {m_sys:#x}\nMENU_LOADSTR = {m_load:#x}\nMENU_GFX = {m_gfx:#x}\nMENU_GFX_LABEL = {m_label:#x}\n")
     f.write("BLOB = bytes.fromhex(\n")
     for i in range(0, len(blob), 32):
         f.write(f'    "{blob[i:i + 32].hex()}"\n')

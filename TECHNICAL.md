@@ -258,6 +258,29 @@ recognised (so not on menus), on the game frame at 160×108:
 The three are screen-blended (`GL_ONE, GL_ONE_MINUS_SRC_COLOR`) over the finished picture,
 after the HD pictures and text. F9 toggles it (HKCU `Glow`).
 
+### Graphics menu
+
+Noir's option menus are tables of 40-byte boxes `{type, function, text method, text, x, y,
+w, h, value*, image}` behind a 24-byte header `{x, y, extra window, boxes, count, heading}`
+(the Tinsel `CONFBOX`/`CONFINIT`, without the size fields and the separate text pointer).
+PopUpConf (`0x43D368`) chooses the header by menu number. The F1 menu (number 0) uses
+`0x479058` (five buttons) or, with debug flag 4 at `0x5B0960`, `0x479160` (six buttons; the fifth
+has function 9, "open menu 6", the developer scene hopper). The patch:
+
+- makes PopUpConf always pick the six-button menu (`0x43D52D` `jnz` → `jmp`). The Escape
+  handler recognises both box tables as the main menu, so the six-button table is edited
+  in place;
+- turns its fifth box into "Graphics" (text method 0: the text field is a `char *`);
+- points menu 6 at the header in [controller/noirgfx.c](controller/noirgfx.c) (`0x43D486`)
+  and gives menu 6 the large panel picture of the Sound menu (jump-table entry `0x478C18`);
+- hooks SysString (`0x45E628`) and LoadStringRes (`0x45E4E8`), so string indices 100 and up
+  become ids `0x7FFF0064…`, which return our own labels.
+
+The page uses the game's own controls: a slider (type 4, max 2) for the smoothing, and tick
+boxes (type 7) whose value pointers are the renderer's settings. The game flips `*value`
+itself; `menu_poll` in the main-thread hook maps the slider and CRT box to the filter number,
+follows F11 the other way, and saves when anything changes.
+
 ### Character sharpening
 
 With the Sharp filter and an HD background or movie frame loaded, pixels that don't match
