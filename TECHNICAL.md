@@ -241,6 +241,23 @@ still equal the original by chance, mostly dark ones. So a texel only counts as 
 whole 3×3 neighbourhood is (each bilinear corner takes the maximum of its neighbourhood's
 "not shown" flags), and the still-on-screen check ignores near-black pixels.
 
+### Light glow and light rays
+
+A post-process in the render thread, run only while a background or movie frame is
+recognised (so not on menus), on the game frame at 160×108:
+
+1. a 4×4 box downsample;
+2. a bright pass that keeps pixels both bright (luma 0.28–0.6 ramp) and much brighter than
+   their surroundings (a 5×5 sparse mean, ±40 game pixels), so lamps glow but a page of the
+   notebook does not; letters in the HD text mask are excluded;
+3. two separable Gaussian blurs, at 160×108 and 40×27, for a tight and a wide halo;
+4. the bright pass is read back (`glReadPixels`), summed in 8×8 blocks, and up to four
+   brightest blocks (with neighbours suppressed) become light positions; a radial blur of
+   the bright pass towards each one (24 samples, decay 0.96) gives the rays.
+
+The three are screen-blended (`GL_ONE, GL_ONE_MINUS_SRC_COLOR`) over the finished picture,
+after the HD pictures and text. F9 toggles it (HKCU `Glow`).
+
 ### Character sharpening
 
 With the Sharp filter and an HD background or movie frame loaded, pixels that don't match

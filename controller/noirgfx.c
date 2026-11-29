@@ -164,6 +164,8 @@ static volatile int g_r3d_ok;       /* render thread has set up the 3D redraw */
 static R3SLOT *g_r3slot[3];         /* polygon capture, one per frame slot */
 static volatile int g_txt_on = 1;   /* HD text enabled (Shift+F11) */
 static volatile int g_txt_ok;       /* render thread has set up HD text */
+static volatile int g_glow_on = 1;  /* light glow and rays (F9) */
+static int g_prev_f9;
 static TXSLOT *g_txslot[3];         /* letter capture, one per frame slot */
 
 #define NEWFLAG 4u
@@ -241,17 +243,21 @@ static void settings_open(void)
         size = 4;
         if (pRegQueryValueExA(g_hkey, "HDText", 0, &type, &v, &size) == 0 && type == 4)
             g_txt_on = v != 0;
+        size = 4;
+        if (pRegQueryValueExA(g_hkey, "Glow", 0, &type, &v, &size) == 0 && type == 4)
+            g_glow_on = v != 0;
     }
 }
 
 static void settings_save(void)
 {
-    u32 v = (u32)g_mode, hd = g_hd_on ? 1 : 0, r3 = g_r3d_on ? 1 : 0, tx = g_txt_on ? 1 : 0;
+    u32 v = (u32)g_mode, hd = g_hd_on ? 1 : 0, r3 = g_r3d_on ? 1 : 0, tx = g_txt_on ? 1 : 0, gl = g_glow_on ? 1 : 0;
     if (g_hkey) {
         pRegSetValueExA(g_hkey, "Filter", 0, 4 /* REG_DWORD */, &v, 4);
         pRegSetValueExA(g_hkey, "HDBackgrounds", 0, 4, &hd, 4);
         pRegSetValueExA(g_hkey, "HD3D", 0, 4, &r3, 4);
         pRegSetValueExA(g_hkey, "HDText", 0, 4, &tx, 4);
+        pRegSetValueExA(g_hkey, "Glow", 0, 4, &gl, 4);
     }
 }
 
@@ -2020,6 +2026,261 @@ static void spr_status(void)
         pRegSetValueExA(g_hkey, "HDArtStatus", 0, 1 /* REG_SZ */, s, (u32)(p - s));
 }
 
+/* ---- light glow and light rays (F9) ----
+ * Works on the game frame at a quarter of its resolution: a bright pass keeps
+ * pixels much brighter than their surroundings (lamps, windows, candles - not a
+ * page of the notebook), two blurs of it give a tight and a wide halo, and the
+ * few brightest spots, found by reading the bright pass back, send light rays
+ * through the rain and fog (a radial blur of the bright pass towards each one).
+ * The result is screen-blended over the finished picture. */
+#define GL_W 160
+#define GL_H 108
+#define GL_LW 40
+#define GL_LH 27
+#define GL_MAXL 4
+WAPI(void, glReadPixels, int, int, int, int, u32, u32, void *);
+static int g_glow_ok;
+static u32 g_pg_q, g_pg_bp, g_pg_blur, g_pg_shaft, g_pg_comp;
+static u32 g_gt[7], g_gf[7];         /* q, bp, h1, g1, h2, g2, shafts */
+static int ugb_src, ugb_step, ugb_out, ugs_l, ugs_n, ugp_txt, ugc_k;
+static u8 *g_glow_px;
+static float g_lights[GL_MAXL * 3];
+static int g_nlights;
+typedef void (__stdcall *glUniform4f_t)(int, float, float, float, float);
+static glUniform4f_t pglUniform4f;
+
+#define GLOW_VS \
+    "#version 110\n" \
+    "void main() { gl_Position = gl_Vertex; }\n"
+
+static const char fsg_q[] =             /* 640x432 frame -> 160x108, 4x4 box */
+    "#version 110\n"
+    "uniform sampler2D tex;\n"
+    "void main() {\n"
+    "  vec2 b = floor(gl_FragCoord.xy) * 4.0;\n"
+    "  vec3 s = vec3(0.0);\n"
+    "  for (float j = 0.0; j < 4.0; j += 1.0)\n"
+    "    for (float i = 0.0; i < 4.0; i += 1.0)\n"
+    "      s += texture2D(tex, (b + vec2(i, j) + 0.5) / vec2(640.0, 432.0)).rgb;\n"
+    "  gl_FragColor = vec4(s / 16.0, 1.0);\n"
+    "}\n";
+
+static const char fsg_bp[] =            /* bright pass: much brighter than the surroundings */
+    "#version 110\n"
+    "uniform sampler2D q;\n"
+    "uniform sampler2D txtMask;\n"
+    "uniform int useTxt;\n"
+    "const vec2 S = vec2(160.0, 108.0);\n"
+    "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+    "void main() {\n"
+    "  vec2 uv = gl_FragCoord.xy / S;\n"
+    "  vec3 c = texture2D(q, uv).rgb;\n"
+    "  float m = 0.0;\n"
+    "  for (float j = -2.0; j <= 2.0; j += 1.0)\n"
+    "    for (float i = -2.0; i <= 2.0; i += 1.0)\n"
+    "      m += lum(texture2D(q, uv + vec2(i, j) * 5.0 / S).rgb);\n"
+    "  m /= 25.0;\n"
+    "  float l = lum(c);\n"
+    "  float w = smoothstep(0.28, 0.6, l) * smoothstep(0.05, 0.2, l - m);\n"
+    "  if (useTxt != 0) {\n"            /* the letters are not lights */
+    "    float t = 0.0;\n"
+    "    for (float j = 0.0; j < 4.0; j += 1.0)\n"
+    "      for (float i = 0.0; i < 4.0; i += 1.0)\n"
+    "        t = max(t, texture2D(txtMask, (floor(gl_FragCoord.xy) * 4.0 + vec2(i, j) + 0.5) / vec2(640.0, 432.0)).r);\n"
+    "    w *= 1.0 - t;\n"
+    "  }\n"
+    "  gl_FragColor = vec4(c * w, w);\n"
+    "}\n";
+
+static const char fsg_blur[] =          /* 9-tap Gaussian along `stp` (source uv units) */
+    "#version 110\n"
+    "uniform sampler2D src;\n"
+    "uniform vec2 stp;\n"
+    "uniform vec2 outSize;\n"
+    "void main() {\n"
+    "  vec2 uv = gl_FragCoord.xy / outSize;\n"
+    "  vec4 s = texture2D(src, uv) * 0.2270;\n"
+    "  s += (texture2D(src, uv + stp) + texture2D(src, uv - stp)) * 0.1945;\n"
+    "  s += (texture2D(src, uv + 2.0 * stp) + texture2D(src, uv - 2.0 * stp)) * 0.1216;\n"
+    "  s += (texture2D(src, uv + 3.0 * stp) + texture2D(src, uv - 3.0 * stp)) * 0.0541;\n"
+    "  s += (texture2D(src, uv + 4.0 * stp) + texture2D(src, uv - 4.0 * stp)) * 0.0162;\n"
+    "  gl_FragColor = s;\n"
+    "}\n";
+
+static const char fsg_shaft[] =         /* light rays: radial blur of the bright pass */
+    "#version 110\n"
+    "uniform sampler2D bp;\n"
+    "uniform vec3 lights[4];\n"         /* uv, strength */
+    "uniform int nLights;\n"
+    "const vec2 S = vec2(160.0, 108.0);\n"
+    "void main() {\n"
+    "  vec2 uv = gl_FragCoord.xy / S;\n"
+    "  vec3 acc = vec3(0.0);\n"
+    "  for (int k = 0; k < 4; k++) {\n"
+    "    if (k >= nLights) break;\n"
+    "    vec2 d = lights[k].xy - uv;\n"
+    "    float dist = length(d * vec2(1.48, 1.0));\n"
+    "    if (dist > 0.45) continue;\n"
+    "    vec3 s = vec3(0.0); float decay = 1.0;\n"
+    "    for (float i = 0.0; i < 24.0; i += 1.0) {\n"
+    "      s += texture2D(bp, uv + d * (i / 24.0)).rgb * decay;\n"
+    "      decay *= 0.96;\n"
+    "    }\n"
+    "    float fall = 1.0 - smoothstep(0.05, 0.45, dist);\n"
+    "    acc += s / 24.0 * lights[k].z * fall;\n"
+    "  }\n"
+    "  gl_FragColor = vec4(acc, 1.0);\n"
+    "}\n";
+
+static const char fsg_comp[] =          /* screen-blended over the picture */
+    "#version 110\n"
+    "uniform sampler2D g1;\n"
+    "uniform sampler2D g2;\n"
+    "uniform sampler2D sh;\n"
+    "uniform vec4 k;\n"                  /* x,y,w,h of the picture in window pixels */
+    "void main() {\n"
+    "  vec2 uv = (gl_FragCoord.xy - k.xy) / k.zw;\n"
+    "  uv.y = 1.0 - uv.y;\n"
+    "  vec3 c = texture2D(g1, uv).rgb * 0.45 + texture2D(g2, uv).rgb * 0.35 + texture2D(sh, uv).rgb * 0.6;\n"
+    "  gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+static void glow_init(void)
+{
+    pglReadPixels = (glReadPixels_t)ext_proc("opengl32.dll", "glReadPixels");
+    pglUniform3fv = (glUniform3fv_t)pwglGetProcAddress("glUniform3fv");
+    pglUniform4f = (glUniform4f_t)pwglGetProcAddress("glUniform4f");
+    if (!pglReadPixels || !pglUniform3fv || !pglUniform4f || !pglGenFramebuffers)
+        return;
+    g_pg_q = link(GLOW_VS, fsg_q);
+    g_pg_bp = link(GLOW_VS, fsg_bp);
+    g_pg_blur = link(GLOW_VS, fsg_blur);
+    g_pg_shaft = link(GLOW_VS, fsg_shaft);
+    g_pg_comp = link(GLOW_VS, fsg_comp);
+    if (!g_pg_q || !g_pg_bp || !g_pg_blur || !g_pg_shaft || !g_pg_comp)
+        return;
+    static const int sz[7][2] = { { GL_W, GL_H }, { GL_W, GL_H }, { GL_W, GL_H }, { GL_W, GL_H },
+                                  { GL_LW, GL_LH }, { GL_LW, GL_LH }, { GL_W, GL_H } };
+    for (int i = 0; i < 7; i++) {
+        make_tex(&g_gt[i], 13 + i, sz[i][0], sz[i][1], GL_RGBA8, GL_BGRA, 1);
+        if (!make_fbo(&g_gf[i], g_gt[i], 0, sz[i][0], sz[i][1]))
+            return;
+    }
+    g_glow_px = (u8 *)pVirtualAlloc(0, GL_W * GL_H * 4, 0x3000, 4);
+    if (!g_glow_px)
+        return;
+    pglUseProgram(g_pg_q);
+    pglUniform1i(pglGetUniformLocation(g_pg_q, "tex"), 0);
+    pglUseProgram(g_pg_bp);
+    pglUniform1i(pglGetUniformLocation(g_pg_bp, "q"), 13);
+    pglUniform1i(pglGetUniformLocation(g_pg_bp, "txtMask"), 8);
+    ugp_txt = pglGetUniformLocation(g_pg_bp, "useTxt");
+    pglUseProgram(g_pg_blur);
+    ugb_src = pglGetUniformLocation(g_pg_blur, "src");
+    ugb_step = pglGetUniformLocation(g_pg_blur, "stp");
+    ugb_out = pglGetUniformLocation(g_pg_blur, "outSize");
+    pglUseProgram(g_pg_shaft);
+    pglUniform1i(pglGetUniformLocation(g_pg_shaft, "bp"), 14);
+    ugs_l = pglGetUniformLocation(g_pg_shaft, "lights");
+    ugs_n = pglGetUniformLocation(g_pg_shaft, "nLights");
+    pglUseProgram(g_pg_comp);
+    pglUniform1i(pglGetUniformLocation(g_pg_comp, "g1"), 16);
+    pglUniform1i(pglGetUniformLocation(g_pg_comp, "g2"), 18);
+    pglUniform1i(pglGetUniformLocation(g_pg_comp, "sh"), 19);
+    ugc_k = pglGetUniformLocation(g_pg_comp, "k");
+    pglUseProgram(g_prog);
+    pglActiveTexture(GL_TEXTURE0);
+    pglBindTexture(GL_TEXTURE_2D, g_tex);
+    g_glow_ok = 1;
+}
+
+/* The brightest few spots of the bright pass (read back, 160x108), for the rays. */
+static void glow_lights(void)
+{
+    enum { B = 8, BW = GL_W / B, BH = (GL_H + B - 1) / B };
+    static int sum[BW * BH];
+    pglReadPixels(0, 0, GL_W, GL_H, GL_BGRA, GL_UNSIGNED_BYTE, g_glow_px);
+    for (int i = 0; i < BW * BH; i++)
+        sum[i] = 0;
+    for (int y = 0; y < GL_H; y++)
+        for (int x = 0; x < GL_W; x++)
+            sum[(y / B) * BW + x / B] += g_glow_px[(y * GL_W + x) * 4 + 3];
+    g_nlights = 0;
+    while (g_nlights < GL_MAXL) {
+        int best = -1, bv = 6 * 255;            /* at least ~6 fully lit texels */
+        for (int i = 0; i < BW * BH; i++)
+            if (sum[i] > bv) { bv = sum[i]; best = i; }
+        if (best < 0)
+            break;
+        int bx = best % BW, by = best / BW;
+        float sx = 0, sy = 0, sw = 0;
+        for (int y = (by - 1) * B; y < (by + 2) * B; y++)
+            for (int x = (bx - 1) * B; x < (bx + 2) * B; x++) {
+                if (x < 0 || y < 0 || x >= GL_W || y >= GL_H)
+                    continue;
+                float w = g_glow_px[(y * GL_W + x) * 4 + 3];
+                sx += w * (x + 0.5f); sy += w * (y + 0.5f); sw += w;
+            }
+        float *l = g_lights + g_nlights * 3;
+        l[0] = sx / sw / GL_W;
+        l[1] = sy / sw / GL_H;
+        l[2] = bv > 40 * 255 ? 1.0f : bv / (40.0f * 255.0f);
+        g_nlights++;
+        for (int y = by - 2; y <= by + 2; y++)  /* not the same light again */
+            for (int x = bx - 2; x <= bx + 2; x++)
+                if (x >= 0 && y >= 0 && x < BW && y < BH)
+                    sum[y * BW + x] = 0;
+    }
+}
+
+static void glow_pass(int i, int w, int h)
+{
+    pglBindFramebuffer(GL_FRAMEBUFFER, g_gf[i]);
+    pglViewport(0, 0, w, h);
+    fullscreen_quad();
+}
+
+static void glow_blur(int src, int dst, int w, int h, float sx, float sy)
+{
+    pglUniform1i(ugb_src, 13 + src);
+    pglUniform2f(ugb_step, sx, sy);
+    pglUniform2f(ugb_out, (float)w, (float)h);
+    glow_pass(dst, w, h);
+}
+
+/* After the picture is drawn: viewport rectangle (x, y, w, h) of the picture. */
+static void glow_draw(int x, int y, int w, int h, int usetxt)
+{
+    if (!g_glow_ok || !g_glow_on || !g_bg_ok || g_mode == 2)
+        return;
+    pglUseProgram(g_pg_q);
+    glow_pass(0, GL_W, GL_H);
+    pglUseProgram(g_pg_bp);
+    pglUniform1i(ugp_txt, usetxt && txt_active());
+    glow_pass(1, GL_W, GL_H);
+    glow_lights();
+    pglUseProgram(g_pg_blur);
+    glow_blur(1, 2, GL_W, GL_H, 1.5f / GL_W, 0.0f);         /* tight halo */
+    glow_blur(2, 3, GL_W, GL_H, 0.0f, 1.5f / GL_H);
+    glow_blur(3, 4, GL_LW, GL_LH, 4.0f / GL_W, 0.0f);       /* wide halo */
+    glow_blur(4, 5, GL_LW, GL_LH, 0.0f, 1.5f / GL_LH);
+    pglUseProgram(g_pg_shaft);
+    pglUniform3fv(ugs_l, GL_MAXL, g_lights);
+    pglUniform1i(ugs_n, g_nlights);
+    glow_pass(6, GL_W, GL_H);
+
+    pglBindFramebuffer(GL_FRAMEBUFFER, 0);
+    pglViewport(x, y, w, h);
+    pglUseProgram(g_pg_comp);
+    pglUniform4f(ugc_k, (float)x, (float)y, (float)w, (float)h);
+    pglEnable(GL_BLEND);
+    pglBlendFunc(1 /* GL_ONE */, 0x0301 /* GL_ONE_MINUS_SRC_COLOR */);
+    fullscreen_quad();
+    pglDisable(GL_BLEND);
+    pglUseProgram(g_prog);
+    pglActiveTexture(GL_TEXTURE0);
+}
+
 static int gl_init(void)
 {
     PFD pfd;
@@ -2115,6 +2376,7 @@ static void draw(void)
         spr_draw();
     if (usetxt && txt_active())
         txt_draw();
+    glow_draw(l, ch - t - h, w, h, usetxt);
     pSwapBuffers(g_dc);
 }
 
@@ -2133,8 +2395,9 @@ static u32 __stdcall render_thread(void *arg)
     spr_init();
     spr_status();
     r3t_init();
+    glow_init();
     g_state = 2;
-    int last_mode = -1, last_hd = -1, last_r3d = -1, last_txt = -1, st_txt = -1, st_polys = -1, st_ff = -1, st_frames = 0;
+    int last_mode = -1, last_hd = -1, last_r3d = -1, last_txt = -1, last_glow = -1, st_txt = -1, st_polys = -1, st_ff = -1, st_frames = 0;
     for (;;) {
         pWaitForSingleObject(g_event, 250);
         int fresh = 0;
@@ -2175,7 +2438,9 @@ static u32 __stdcall render_thread(void *arg)
             }
             fresh = 1;
         }
-        if (fresh || g_mode != last_mode || g_hd_on != last_hd || g_r3d_on != last_r3d || g_txt_on != last_txt) {
+        if (fresh || g_mode != last_mode || g_hd_on != last_hd || g_r3d_on != last_r3d || g_txt_on != last_txt ||
+            g_glow_on != last_glow) {
+            last_glow = g_glow_on;
             last_mode = g_mode;
             last_hd = g_hd_on;
             last_r3d = g_r3d_on;
@@ -2356,4 +2621,12 @@ void gfx_poll(void)
         pSetEvent(g_event);
     }
     g_prev_f12 = down12;
+
+    int down9 = (pGetAsyncKeyState(0x78) & 0x8000) != 0 && pGetForegroundWindow() == GAME_HWND;
+    if (down9 && !g_prev_f9) {     /* F9: light glow and rays */
+        g_glow_on = !g_glow_on;
+        settings_save();
+        pSetEvent(g_event);
+    }
+    g_prev_f9 = down9;
 }

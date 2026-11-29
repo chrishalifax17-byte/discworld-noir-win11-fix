@@ -106,6 +106,10 @@ and those pictures are upscaled and used from then on. Run `make_hd_textures.py`
 way for 3D character textures. A Steam launcher can run both after the game closes, so the
 places and people you visit become HD the next time you play.
 
+**Light glow and light rays (F9).** Lamps, windows and candles get a soft halo, and the
+brightest lights send faint rays through the rain and fog. It is worked out from each frame,
+so it needs no extra files. F9 turns it on and off; the setting is saved.
+
 No upscaled art is included here. You build it from your own game files:
 
 1. Build the tools (MSYS2 UCRT64, for example):
